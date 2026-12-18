@@ -34,7 +34,11 @@ Pre-registered rules (do not tune on live results)
     >= 25 closed condors with win rate < 70% and net P&L < 0
 
 Alpaca
-  chain  : data v1beta1/options/snapshots/SPY (feed=indicative; greeks + IV included)
+  chain  : data v1beta1/options/snapshots/SPY (feed=opra; real-time NBBO,
+           greeks + IV included -- switched from feed=indicative Oct 30 2026,
+           James has a paid Algo Trader Plus subscription entitling real OPRA
+           data, confirmed by direct API probe; indicative is a free,
+           15-min-delayed derivative of the same feed)
   orders : /v2/orders order_class=mleg, type=limit, 4 legs. Credit orders carry a
            NEGATIVE limit_price (dashboard convention); if the API rejects the sign
            we retry positive once and record which worked in state["price_sign"].
@@ -134,14 +138,14 @@ def parse_occ(sym):
 
 # ── market data ─────────────────────────────────────────────────────────────
 def spot_price(h):
-    s = get(f"{DATA}/v2/stocks/snapshots", h, symbols="SPY", feed="iex")["SPY"]
+    s = get(f"{DATA}/v2/stocks/snapshots", h, symbols="SPY", feed="sip")["SPY"]
     return float(s["latestTrade"]["p"])
 
 
 def chain(h, exp_lo, exp_hi):
     snaps, token = {}, None
     while True:
-        p = {"feed": "indicative", "limit": 1000, "expiration_date_gte": exp_lo.isoformat(), "expiration_date_lte": exp_hi.isoformat()}
+        p = {"feed": "opra", "limit": 1000, "expiration_date_gte": exp_lo.isoformat(), "expiration_date_lte": exp_hi.isoformat()}
         if token:
             p["page_token"] = token
         d = get(f"{DATA}/v1beta1/options/snapshots/SPY", h, **p)
@@ -165,7 +169,7 @@ def chain(h, exp_lo, exp_hi):
 
 
 def quotes(h, syms):
-    d = get(f"{DATA}/v1beta1/options/quotes/latest", h, symbols=",".join(syms), feed="indicative")
+    d = get(f"{DATA}/v1beta1/options/quotes/latest", h, symbols=",".join(syms), feed="opra")
     out = {}
     for s, q in d.get("quotes", {}).items():
         out[s] = {"bid": float(q["bp"]), "ask": float(q["ap"]), "mid": (float(q["bp"]) + float(q["ap"])) / 2}

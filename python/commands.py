@@ -568,6 +568,62 @@ def register_commands(tree: app_commands.CommandTree, guild: discord.Object,
         ]
 
     # ─────────────────────────────────────────────────────────────────────────
+    # HYPE GROUP  /hype <subcommand>
+    # ─────────────────────────────────────────────────────────────────────────
+    hype_group = app_commands.Group(name="hype", description="hype commands", guild_ids=[guild.id])
+
+    def _hype_engine_block():
+        rows = [
+            "      o  O",
+            "    _][____.--.",
+            "   |______|[]|",
+            "    'O-O-O--O-'",
+        ]
+        w = max(len(r) for r in rows)
+        return [r.ljust(w) for r in rows]
+
+    def _hype_box_car(text, min_width=21):
+        text = text.upper()
+        w = max(min_width, len(text) + 6)
+        if w % 2:
+            w += 1
+        top = " " + "_" * (w - 2) + " "
+        mid = "|" + text.center(w - 2) + "|"
+        bot = "|" + "_" * (w - 2) + "|"
+        wheel = list(" " * w)
+        for i, ch in enumerate("(o)"):
+            wheel[2 + i] = ch
+            wheel[w - 5 + i] = ch
+        return [top, mid, bot, "".join(wheel)]
+
+    def _build_hype_train(who=None):
+        """Monospace ASCII train. Must stay inside a ``` code block in Discord -
+        the underscores/slashes get mangled into italics/strikethrough otherwise."""
+        eng = _hype_engine_block()
+        sign_text = f"{who.upper()} HYPE TRAIN" if who else "HYPE TRAIN"
+        cars = [_hype_box_car(sign_text, min_width=23), _hype_box_car("TOOT TOOT!", min_width=15)]
+        blocks = [eng] + cars
+        gap = "  "
+        n = max(len(b) for b in blocks)
+        rows = [gap.join(b[i] for b in blocks) for i in range(n)]
+        total_w = len(rows[-1])
+        rail = ("=|" * (total_w // 2 + 1))[:total_w]
+        rows.append(rail)
+        return "\n".join(rows)
+
+    @hype_group.command(name="train", description="choo choo! send the hype train")
+    @app_commands.describe(who="who/what we're hyping up (optional)")
+    async def hype_train(interaction: discord.Interaction, who: str = None):
+        if who:
+            who = who.strip()[:20]
+        banner = (f"🚂💨 TOOT TOOT! ALL ABOARD THE **{who.upper()}** HYPE TRAIN 💨🚂" if who
+                  else "🚂💨 TOOT TOOT! ALL ABOARD THE HYPE TRAIN 💨🚂")
+        art = _build_hype_train(who)
+        await _quick(interaction, f"{banner}\n```\n{art}\n```")
+
+    tree.add_command(hype_group)
+
+    # ─────────────────────────────────────────────────────────────────────────
     # WEATHER GROUP  /weather <subcommand>
     # ─────────────────────────────────────────────────────────────────────────
     weather_group = app_commands.Group(name="weather", description="weather commands", guild_ids=[guild.id])
@@ -2238,6 +2294,37 @@ def register_commands(tree: app_commands.CommandTree, guild: discord.Object,
     @jags_group.command(name="howbout", description="how bout them jags")
     async def jags_howbout(interaction: discord.Interaction):
         await _defer(interaction)
+        lines = [
+            "howbout them jaguars!",
+            "richard \"i dont watch the games\" sherman come out and play you pussy ass bitch",
+            "all them bronco fans who were talking shit - talk that shit now",
+            "i'm generational",
+            "i went in to denver who was supposed to have the best defense in the league, i carved them up.",
+            "i'm FUCKING balling.",
+            "sean payton's bountygate 2 incentives didnt work.",
+            "i took out my meat - you know what he had to say about that?",
+            "*digest it, umm, cant spit it out, you gotta swallow it*",
+            "thats right, swallow it like a good girl. small market this dick bitch.",
+            "bo nix? more like nose dick.",
+            "their fans really thought he was better than me? denver fans? stupid as fuck. must be that thin air.",
+            "this is my league now.",
+            "we got the coach of the year, the mvp, the comeback player of the year, the best defense in the league, the best offense, the best wide receivers.",
+            "the best tight end second only to my wife.",
+            "the best fans.",
+            "well some of them stupid as fuck - im talking to you doodoodrew and all them haters.",
+            "if you ever talked shit about me or my team, you're titans fans now.",
+            "dont be celebrating you heard my boy walker.",
+            "choke job stroud tried his best to lose.",
+            "fuckin idiots really thought that bum ass bitch was better than me?",
+            "...",
+            "gives great dome though...",
+            "anyways i'm going into indy next week to play grandpa rivers.",
+            "sorry to disappoint the wish-he-was-brady-bunch.",
+            "tell them kids you coach to do their best richard sherman impression next week and dont watch.",
+        ]
+        for line in lines:
+            await _send(interaction, line)
+            await asyncio.sleep(2)
         await _send(interaction, file=discord.File(os.path.join(op, "sports/nfl/howBout.mov")))
 
     tree.add_command(jags_group)
@@ -2592,7 +2679,20 @@ def register_commands(tree: app_commands.CommandTree, guild: discord.Object,
             combo can blow past a short timeout on a loaded morning, so this
             needs more headroom than the other /ball fetches and must log on
             failure instead of silently returning [] (bit us Oct 2026 - CFB
-            section just vanished from the post with zero trace in the logs)."""
+            section just vanished from the post with zero trace in the logs).
+
+            IMPORTANT: ESPN's `dates` param only filters to that single day
+            while the season is in regular-season mode. The instant the season
+            flips to Postseason/Bowls (mid-Dec), `dates=YYYYMMDD` with
+            groups=80 is silently ignored server-side and the endpoint returns
+            EVERY remaining bowl game through the natty (confirmed by querying
+            Dec 12 2026 vs Dec 13 2026 and getting byte-identical ~47-game
+            payloads spanning Dec 15-Jan 26). Since playoff teams are ranked,
+            the Top-25 filter below used to still find matches and silently
+            post weeks of future bowl games mislabeled as "Today" (bit us Dec
+            2026 - opposite failure mode of the Oct 2026 bug: section wasn't
+            missing, it was wrong). So we re-filter events to the requested
+            Eastern-calendar date ourselves instead of trusting the API."""
             url = "https://site.api.espn.com/apis/site/v2/sports/football/college-football/scoreboard"
             try:
                 async with aiohttp.ClientSession() as s:
@@ -2606,8 +2706,21 @@ def register_commands(tree: app_commands.CommandTree, guild: discord.Object,
                             return []
                         data = await r.json()
                 events = data.get("events", [])
+                try:
+                    target_date = _dt.datetime.strptime(date_str, "%Y%m%d").date()
+                except ValueError:
+                    target_date = None
                 ranked = []
                 for ev in events:
+                    if target_date is not None:
+                        raw_date = ev.get("date", "")
+                        try:
+                            ev_utc = _dt.datetime.strptime(raw_date, "%Y-%m-%dT%H:%MZ").replace(tzinfo=pytz.utc)
+                            ev_date_et = ev_utc.astimezone(eastern).date()
+                        except ValueError:
+                            ev_date_et = None
+                        if ev_date_et != target_date:
+                            continue
                     comps = ev.get("competitions", [])
                     if not comps:
                         continue
@@ -2696,6 +2809,18 @@ def register_commands(tree: app_commands.CommandTree, guild: discord.Object,
                 pass
             return None
 
+        def _soccer_safe_get(d, *keys, default=""):
+            """Walk a chain of dict.get() calls, tolerating ESPN returning an
+            explicit null for an intermediate key (plain dict.get(k, {}) only
+            falls back to {} when the key is ABSENT, not when it's present
+            with value None - that's what crashed /ball on Dec 2 2026 when
+            ESPN's EPL odds payload had "odds": [None])."""
+            for k in keys:
+                if not isinstance(d, dict):
+                    return default
+                d = d.get(k)
+            return d if d is not None else default
+
         def _build_soccer_embed(events, title, color, thumb_url, sep=" @ "):
             """Build a discord.Embed for a list of ESPN soccer scoreboard events, or None if empty."""
             if not events:
@@ -2703,81 +2828,95 @@ def register_commands(tree: app_commands.CommandTree, guild: discord.Object,
             emb = discord.Embed(title=title, color=color)
             emb.set_thumbnail(url=thumb_url)
             for ev in events:
-                comps = ev.get("competitions", [])
-                if not comps:
-                    continue
-                c = comps[0]
-                competitors = c.get("competitors", [])
-                status_type = ev.get("status", {}).get("type", {})
-                status_name = status_type.get("name", "")
-                status_detail = status_type.get("detail", status_type.get("shortDetail", ""))
-                clock = ev.get("status", {}).get("displayClock", "")
+                try:
+                    comps = ev.get("competitions", [])
+                    if not comps:
+                        continue
+                    c = comps[0]
+                    competitors = c.get("competitors", [])
+                    status_type = ev.get("status", {}).get("type", {})
+                    status_name = status_type.get("name", "")
+                    status_detail = status_type.get("detail", status_type.get("shortDetail", ""))
+                    clock = ev.get("status", {}).get("displayClock", "")
 
-                away_comp, home_comp = None, None
-                for comp in competitors:
-                    if comp.get("homeAway") == "away":
-                        away_comp = comp
+                    away_comp, home_comp = None, None
+                    for comp in competitors:
+                        if comp.get("homeAway") == "away":
+                            away_comp = comp
+                        else:
+                            home_comp = comp
+                    if not away_comp or not home_comp:
+                        teams  = [comp.get("team", {}).get("shortDisplayName", "?") for comp in competitors]
+                        scores = [comp.get("score", "") for comp in competitors]
+                        away_name_s = teams[0] if teams else "?"
+                        home_name_s = teams[1] if len(teams) > 1 else "?"
                     else:
-                        home_comp = comp
-                if not away_comp or not home_comp:
-                    teams  = [comp.get("team", {}).get("shortDisplayName", "?") for comp in competitors]
-                    scores = [comp.get("score", "") for comp in competitors]
-                    away_name_s = teams[0] if teams else "?"
-                    home_name_s = teams[1] if len(teams) > 1 else "?"
-                else:
-                    away_name_s = away_comp.get("team", {}).get("shortDisplayName", "?")
-                    home_name_s = home_comp.get("team", {}).get("shortDisplayName", "?")
-                    scores = [away_comp.get("score", ""), home_comp.get("score", "")]
+                        away_name_s = away_comp.get("team", {}).get("shortDisplayName", "?")
+                        home_name_s = home_comp.get("team", {}).get("shortDisplayName", "?")
+                        scores = [away_comp.get("score", ""), home_comp.get("score", "")]
 
-                matchup = f"{away_name_s}{sep}{home_name_s}"
+                    matchup = f"{away_name_s}{sep}{home_name_s}"
 
-                is_live  = status_name in ("STATUS_IN_PROGRESS", "STATUS_HALFTIME")
-                is_final = status_name in ("STATUS_FINAL", "STATUS_FULL_TIME", "STATUS_POSTPONED")
+                    is_live  = status_name in ("STATUS_IN_PROGRESS", "STATUS_HALFTIME")
+                    is_final = status_name in ("STATUS_FINAL", "STATUS_FULL_TIME", "STATUS_POSTPONED")
 
-                if is_live or is_final:
-                    score_str = f"{scores[0]} - {scores[1]}" if all(str(s) != "" for s in scores) else "? - ?"
-                    suffix = f"  ({clock})" if is_live and clock and clock != "0'" else ("  (FT)" if is_final else "")
-                    val = f"🔴 {score_str}{suffix}" if is_live else f"✅ {score_str}  (FT)"
-                else:
-                    val = status_detail or "TBD"
+                    if is_live or is_final:
+                        score_str = f"{scores[0]} - {scores[1]}" if all(str(s) != "" for s in scores) else "? - ?"
+                        suffix = f"  ({clock})" if is_live and clock and clock != "0'" else ("  (FT)" if is_final else "")
+                        val = f"🔴 {score_str}{suffix}" if is_live else f"✅ {score_str}  (FT)"
+                    else:
+                        val = status_detail or "TBD"
 
-                    odds_list = c.get("odds", [])
-                    if odds_list:
-                        o = odds_list[0]
-                        ml  = o.get("moneyline", {})
-                        ps  = o.get("pointSpread", {})
-                        tot = o.get("total", {})
+                        # odds_list entries can be a bare `None` (ESPN sends
+                        # "odds": [null] for some fixtures) - filter those out
+                        # before indexing, or o.get(...) below raises
+                        # AttributeError and kills the whole /ball post.
+                        odds_list = [o for o in (c.get("odds") or []) if isinstance(o, dict)]
+                        if odds_list:
+                            o = odds_list[0]
+                            ml  = _soccer_safe_get(o, "moneyline", default={}) or {}
+                            ps  = _soccer_safe_get(o, "pointSpread", default={}) or {}
+                            tot = _soccer_safe_get(o, "total", default={}) or {}
 
-                        away_ml  = ml.get("away",  {}).get("close", {}).get("odds", "")
-                        home_ml  = ml.get("home",  {}).get("close", {}).get("odds", "")
-                        draw_ml  = ml.get("draw",  {}).get("close", {}).get("odds", "") or str(o.get("drawOdds", {}).get("moneyLine", ""))
+                            away_ml  = _soccer_safe_get(ml, "away", "close", "odds")
+                            home_ml  = _soccer_safe_get(ml, "home", "close", "odds")
+                            draw_ml  = _soccer_safe_get(ml, "draw", "close", "odds") or str(_soccer_safe_get(o, "drawOdds", "moneyLine"))
 
-                        away_spread = ps.get("away", {}).get("close", {}).get("line", "")
-                        away_sp_odds = ps.get("away", {}).get("close", {}).get("odds", "")
-                        home_spread = ps.get("home", {}).get("close", {}).get("line", "")
-                        home_sp_odds = ps.get("home", {}).get("close", {}).get("odds", "")
+                            away_spread  = _soccer_safe_get(ps, "away", "close", "line")
+                            away_sp_odds = _soccer_safe_get(ps, "away", "close", "odds")
+                            home_spread  = _soccer_safe_get(ps, "home", "close", "line")
+                            home_sp_odds = _soccer_safe_get(ps, "home", "close", "odds")
 
-                        ou_line  = tot.get("over", {}).get("close", {}).get("line", "")
-                        ou_over  = tot.get("over", {}).get("close", {}).get("odds", "")
-                        ou_under = tot.get("under", {}).get("close", {}).get("odds", "")
+                            ou_line  = _soccer_safe_get(tot, "over", "close", "line")
+                            ou_over  = _soccer_safe_get(tot, "over", "close", "odds")
+                            ou_under = _soccer_safe_get(tot, "under", "close", "odds")
 
-                        lines = []
-                        if away_ml and home_ml:
-                            draw_str = f"  Draw {draw_ml}" if draw_ml else ""
-                            lines.append(f"ML: {away_name_s} {away_ml} / {home_name_s} {home_ml}{draw_str}")
-                        if away_spread and home_spread:
-                            lines.append(f"Spread: {away_name_s} {away_spread} ({away_sp_odds}) / {home_name_s} {home_spread} ({home_sp_odds})")
-                        if ou_line and ou_over:
-                            lines.append(f"O/U: {ou_line} (o {ou_over} / u {ou_under})")
+                            lines = []
+                            if away_ml and home_ml:
+                                draw_str = f"  Draw {draw_ml}" if draw_ml else ""
+                                lines.append(f"ML: {away_name_s} {away_ml} / {home_name_s} {home_ml}{draw_str}")
+                            if away_spread and home_spread:
+                                lines.append(f"Spread: {away_name_s} {away_spread} ({away_sp_odds}) / {home_name_s} {home_spread} ({home_sp_odds})")
+                            if ou_line and ou_over:
+                                lines.append(f"O/U: {ou_line} (o {ou_over} / u {ou_under})")
 
-                        if lines:
-                            val += "\n" + "\n".join(lines)
+                            if lines:
+                                val += "\n" + "\n".join(lines)
 
-                venue_str = c.get("venue", {}).get("fullName", "")
-                if venue_str:
-                    val += f"\n📍 {venue_str}"
+                    venue_str = c.get("venue", {}).get("fullName", "")
+                    if venue_str:
+                        val += f"\n📍 {venue_str}"
 
-                emb.add_field(name=matchup, value=val, inline=False)
+                    emb.add_field(name=matchup, value=val, inline=False)
+                except Exception as e:
+                    # one malformed event (bad odds payload, missing field,
+                    # etc.) must never take down the rest of /ball - log and
+                    # skip just this game instead (bit us Dec 2026 - ESPN's
+                    # "odds": [null] on an EPL fixture raised unguarded and
+                    # aborted the whole post, so NBA/NHL/MLB - already built
+                    # earlier - never got sent either).
+                    print(f"[ball] soccer event skipped ({title}): {type(e).__name__}: {e}", flush=True)
+                    continue
             return emb
 
         def _build_cfb_embed(events, title):
@@ -3018,49 +3157,73 @@ def register_commands(tree: app_commands.CommandTree, guild: discord.Object,
         # nextNFL.R populates with only the single next chronological game
         # league-wide (head(1)) - so /ball showed at most one NFL game even
         # on a full Sunday slate. (fixed Sep 2026)
-        if nfl_events:
-            nfl_emb = _build_nfl_scoreboard_embed(
-                nfl_events, f"🏈 NFL - {day_label}",
-                thumb_url="https://a.espncdn.com/i/teamlogos/leagues/500/nfl.png",
-            )
-            embeds.append(nfl_emb)
+        # Each sport's embed is built in its own try/except: one bad payload
+        # must never take down the others. Before this, a single uncaught
+        # exception anywhere after NBA/NHL/MLB in this function (e.g. the
+        # EPL odds bug below) killed _post_ball entirely, so embeds already
+        # built earlier (NBA/NHL/MLB) - which are only sent in the final
+        # batch further down - silently never went out (Dec 2 2026).
+        try:
+            if nfl_events:
+                nfl_emb = _build_nfl_scoreboard_embed(
+                    nfl_events, f"🏈 NFL - {day_label}",
+                    thumb_url="https://a.espncdn.com/i/teamlogos/leagues/500/nfl.png",
+                )
+                embeds.append(nfl_emb)
+        except Exception as e:
+            print(f"[ball] NFL embed failed: {type(e).__name__}: {e}", flush=True)
 
         # ── College Football (Top 25) ────────────────────────────────────────
-        cfb_emb = _build_cfb_embed(cfb_events, f"🏈 College Football (Top 25) - {day_label}")
-        if cfb_emb:
-            embeds.append(cfb_emb)
+        try:
+            cfb_emb = _build_cfb_embed(cfb_events, f"🏈 College Football (Top 25) - {day_label}")
+            if cfb_emb:
+                embeds.append(cfb_emb)
+        except Exception as e:
+            print(f"[ball] CFB embed failed: {type(e).__name__}: {e}", flush=True)
 
         # ── World Cup ─────────────────────────────────────────────────────────
-        wc_emb = _build_soccer_embed(
-            wc_events, f"🏆 2026 FIFA World Cup - {day_label}", 0x1a6b3a,
-            "https://a.espncdn.com/i/leaguelogos/soccer/500-dark/4.png", sep=" vs "
-        )
-        if wc_emb:
-            embeds.append(wc_emb)
+        try:
+            wc_emb = _build_soccer_embed(
+                wc_events, f"🏆 2026 FIFA World Cup - {day_label}", 0x1a6b3a,
+                "https://a.espncdn.com/i/leaguelogos/soccer/500-dark/4.png", sep=" vs "
+            )
+            if wc_emb:
+                embeds.append(wc_emb)
+        except Exception as e:
+            print(f"[ball] World Cup embed failed: {type(e).__name__}: {e}", flush=True)
 
         # ── Premier League ────────────────────────────────────────────────────
-        epl_emb = _build_soccer_embed(
-            epl_events, f"⚽ Premier League - {day_label}", 0x3d195b,
-            "https://a.espncdn.com/i/leaguelogos/soccer/500/23.png"
-        )
-        if epl_emb:
-            embeds.append(epl_emb)
+        try:
+            epl_emb = _build_soccer_embed(
+                epl_events, f"⚽ Premier League - {day_label}", 0x3d195b,
+                "https://a.espncdn.com/i/leaguelogos/soccer/500/23.png"
+            )
+            if epl_emb:
+                embeds.append(epl_emb)
+        except Exception as e:
+            print(f"[ball] EPL embed failed: {type(e).__name__}: {e}", flush=True)
 
         # ── MLS ───────────────────────────────────────────────────────────────
-        mls_emb = _build_soccer_embed(
-            mls_events, f"⚽ MLS - {day_label}", 0x000000,
-            "https://a.espncdn.com/i/leaguelogos/soccer/500/19.png"
-        )
-        if mls_emb:
-            embeds.append(mls_emb)
+        try:
+            mls_emb = _build_soccer_embed(
+                mls_events, f"⚽ MLS - {day_label}", 0x000000,
+                "https://a.espncdn.com/i/leaguelogos/soccer/500/19.png"
+            )
+            if mls_emb:
+                embeds.append(mls_emb)
+        except Exception as e:
+            print(f"[ball] MLS embed failed: {type(e).__name__}: {e}", flush=True)
 
         # ── UEFA Champions League ────────────────────────────────────────────
-        ucl_emb = _build_soccer_embed(
-            ucl_events, f"⚽ Champions League - {day_label}", 0x0e1e5b,
-            "https://a.espncdn.com/i/leaguelogos/soccer/500/2.png", sep=" vs "
-        )
-        if ucl_emb:
-            embeds.append(ucl_emb)
+        try:
+            ucl_emb = _build_soccer_embed(
+                ucl_events, f"⚽ Champions League - {day_label}", 0x0e1e5b,
+                "https://a.espncdn.com/i/leaguelogos/soccer/500/2.png", sep=" vs "
+            )
+            if ucl_emb:
+                embeds.append(ucl_emb)
+        except Exception as e:
+            print(f"[ball] UCL embed failed: {type(e).__name__}: {e}", flush=True)
 
         # ── UFC ───────────────────────────────────────────────────────────────
         if ufc_event:

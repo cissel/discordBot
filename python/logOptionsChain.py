@@ -36,7 +36,7 @@ def main():
     spot = spot_price(h)
     snaps, token = {}, None
     while True:
-        p = {"feed": "indicative", "limit": 1000, "expiration_date_gte": today.isoformat(),
+        p = {"feed": "opra", "limit": 1000, "expiration_date_gte": today.isoformat(),
              "expiration_date_lte": (today + dt.timedelta(days=DTE_MAX)).isoformat()}
         if token:
             p["page_token"] = token

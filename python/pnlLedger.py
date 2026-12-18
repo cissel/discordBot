@@ -3,14 +3,21 @@
 pnlLedger.py
 ============
 Consolidated, account-reconciled P&L ledger across every live strategy on
-the shared Alpaca paper account, plus the sportsbook +EV logs.
+the shared Alpaca paper account.
 
-Why this exists: the SPY autopilot, three market-making bots and three crypto
-grid bots all trade ONE paper account. Each writes its own state/fill logs,
-and the SPY trade log's "equity" column is account-wide, so none of them can
-answer "is THIS strategy making money" on its own. This script rebuilds P&L
-per strategy from the broker's own FILL activities (the only complete record
-of what executed) rather than from each bot's self-reported logs.
+Why this exists: SPY autopilot and the SPY vol book (iron condors) trade ONE
+paper account. Each writes its own state/fill logs, and the SPY trade log's
+"equity" column is account-wide, so none of them can answer "is THIS strategy
+making money" on its own. This script rebuilds P&L per strategy from the
+broker's own FILL activities (the only complete record of what executed)
+rather than from each bot's self-reported logs.
+
+Note: the MM bots (SOXL/TQQQ/GME) and crypto grid bots (BTC/ETH/SOL) were
+killed/flattened Oct 19 2026. Their fills are explicitly dropped (not even
+bucketed as legacy) via DROPPED_SYMBOLS so they no longer appear in the
+table, the daily MTM series, or the R chart. Sportsbook +EV rows were also
+removed from this ledger; those are tracked by the separate bets-recap cron
+jobs instead.
 
 Attribution: symbols are disjoint across strategies, so symbol -> strategy.
 Fills before a strategy's launch date (early tests, manual trades, old sweeps
@@ -45,7 +52,6 @@ Usage
   venv/bin/python3 python/pnlLedger.py              # print table, write files, no post
   venv/bin/python3 python/pnlLedger.py --post       # also post table + chart to #markets
   venv/bin/python3 python/pnlLedger.py --post --channel test-env
-  venv/bin/python3 python/pnlLedger.py --no-sports  # skip the slow ESPN grading pass
 """
 import os
 import sys
@@ -79,14 +85,13 @@ CACHE_START = "2021-01-01T00:00:00Z"
 # symbol -> (strategy label, launch date). Fills before launch -> legacy.
 STRATEGIES = {
     "SPY":     ("SPY autopilot", "2026-07-02"),
-    "SOXL":    ("MM SOXL",       "2026-09-22"),
-    "TQQQ":    ("MM TQQQ (RL)",  "2026-10-15"),
-    "GME":     ("MM GME",        "2026-10-15"),
-    "BTC/USD": ("Grid BTC",      "2026-10-15"),
-    "ETH/USD": ("Grid ETH",      "2026-10-15"),
-    "SOL/USD": ("Grid SOL",      "2026-10-15"),
 }
 LEGACY = "legacy/manual"
+
+# MM bots (SOXL/TQQQ/GME) and crypto grid bots (BTC/ETH/SOL) were killed and
+# flattened Oct 19 2026. Their fills are dropped entirely before book-building
+# (not bucketed as legacy) so they never appear in the table or the R chart.
+DROPPED_SYMBOLS = {"SOXL", "TQQQ", "GME", "BTC/USD", "ETH/USD", "SOL/USD"}
 
 # Options (OCC symbols like SPY261120P00700000). The vol book trades SPY iron
 # condors (volBook.py, launched Oct 20 2026). Option fills are per-share prices
@@ -173,7 +178,9 @@ def refresh_fills(headers, max_pages=400):
     """Incremental pull of FILL + FEE + CFEE activities newer than the cache
     watermark (per type). Pages newest-first and stops at the watermark;
     first run walks back to CACHE_START. Alpaca paper DOES charge regulatory
-    fees on stock sells and crypto pair fees, so fees are part of real P&L."""
+    fees on stock sells and crypto pair fees, so fees are part of real P&L.
+    Fills for DROPPED_SYMBOLS (killed MM/grid bots) are cached like everything
+    else but filtered out by the caller before book-building."""
     cached = load_fill_cache()
     new = []
     for kind in ("FILL", "FEE", "CFEE"):
@@ -235,7 +242,7 @@ def daily_closes(symbol, start_date, headers):
         else:
             r = requests.get(f"{DATA_BASE}/v2/stocks/{symbol}/bars", headers=headers, timeout=20,
                              params={"timeframe": "1Day", "start": f"{start_date}T00:00:00Z",
-                                     "limit": 1000, "feed": "iex", "adjustment": "raw"})
+                                     "limit": 1000, "feed": "sip", "adjustment": "raw"})
             r.raise_for_status()
             bars = r.json().get("bars", []) or []
         for b in bars:
@@ -393,7 +400,11 @@ def reconcile_to_broker(books, positions):
             continue
         for sym, bk in syms.items():
             pos = positions.get(sym) or positions.get(sym.replace("/", ""))
-            pq = float(pos["qty"]) * (-1 if pos and pos.get("side") == "short" else 1) if pos else 0.0
+            # Alpaca's position qty is already signed (negative = short); don't
+            # re-apply a side-based sign on top of it or shorts get double-
+            # negated back to positive (that was the bug - every short leg in
+            # the vol book's iron condors showed up as long after reconcile).
+            pq = float(pos["qty"]) if pos else 0.0
             delta = pq - bk.qty
             if abs(delta) > max(1e-9, 0.005 * max(abs(pq), abs(bk.qty))):
                 bk.reconciled = delta
@@ -457,28 +468,6 @@ def max_drawdown(values):
     return mdd
 
 
-# ── sports EV rows ──────────────────────────────────────────────────────────
-
-def sports_rows():
-    rows = []
-    try:
-        import totalBetsSummary as tbs
-        import clvTracking
-        for label, fn in (("Bets NFL (+EV, $1 flat)", tbs.nfl_totals),
-                          ("Bets MLB (+EV, $1 flat)", tbs.mlb_totals)):
-            graded = fn()[0]
-            wins = sum(1 for g in graded if g["win"])
-            net = sum(g["profit"] for g in graded)
-            clv_list = [g["clv"] for g in graded if g.get("clv") is not None]
-            n_clv, avg_clv, pct_beat, _ = clvTracking.summarize_clv(clv_list)
-            rows.append({"strategy": label, "record": f"{wins}-{len(graded) - wins}",
-                         "n": len(graded), "net": net,
-                         "clv": avg_clv, "clv_beat": pct_beat, "clv_n": n_clv})
-    except Exception as e:
-        print(f"[pnlLedger] sports rows failed: {e}", file=sys.stderr)
-    return rows
-
-
 # ── formatting ──────────────────────────────────────────────────────────────
 
 def money(x, w=9):
@@ -504,12 +493,12 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--post", action="store_true", help="post table + chart to Discord")
     ap.add_argument("--channel", default="test-env")
-    ap.add_argument("--no-sports", action="store_true")
     ap.add_argument("--no-chart", action="store_true")
     args = ap.parse_args(argv)
 
     headers = alpaca_headers()
     fills, n_new = refresh_fills(headers)
+    fills = [f for f in fills if f.get("symbol") not in DROPPED_SYMBOLS]
     positions = get_positions(headers)
     account = get_account(headers)
     today = dt.date.today().isoformat()
@@ -568,8 +557,6 @@ def main(argv=None):
             "status": status_for(total, mdd, days, fills_n),
         })
 
-    sports = [] if args.no_sports else sports_rows()
-
     # ── write files ──
     with open(LEDGER_CSV, "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=list(table[0].keys()))
@@ -620,12 +607,6 @@ def main(argv=None):
         lines.append("inventory reconciled to broker: " + " | ".join(drifts))
     lines.append(f"account equity {float(account['equity']):,.0f}  |  realized is net of fees (REG/TAF/CAT, crypto pair fees)  |  {n_new} new activities ingested")
     lines.append("```")
-    if sports:
-        lines.append("```")
-        for s in sports:
-            clv = f"  CLV {s['clv']*100:+.2f}pp ({s['clv_beat']*100:.0f}% beat close, n={s['clv_n']})" if s.get("clv") is not None else ""
-            lines.append(f"{s['strategy']:<24} {s['record']:>8}  net {s['net']:+.2f}{clv}")
-        lines.append("```")
     text = "\n".join(lines)
     print(text)
 

@@ -745,6 +745,13 @@ def main():
     )
 
     all_rows = main_rows + prop_out_rows
+    if not all_rows:
+        print("No HardRock MLB outcomes available this run (0 main lines, 0 "
+              "props) -- HardRock hasn't posted odds yet for today's slate. "
+              "This is common on sparse World Series days (one game, odds "
+              "posted closer to first pitch). Skipping snapshot/log write "
+              "for this run; the next scheduled run will retry.")
+        return
     df = pd.DataFrame(all_rows)
 
     ts_iso = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")

@@ -68,7 +68,7 @@ def get_options_chain(ticker, dte_max=60):
 
     while True:
         params = {
-            "feed":                  "indicative",
+            "feed":                  "opra",
             "limit":                 1000,
             "expiration_date_gte":   today_str,
             "expiration_date_lte":   exp_end,

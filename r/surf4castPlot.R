@@ -1,10 +1,17 @@
 # surf4castPlot.R by JHCV
+#
+# Rewritten 2026-10-23: surfguru.com redesigned their page and the old
+# rvest scrape (div.surf-hgt / .forecast-time / .wnd-spd / .wnd-dir) no
+# longer matches anything, so this now pulls swell from the Open-Meteo
+# Marine API and wind from the Open-Meteo Forecast API instead of
+# scraping an HTML page. Both are free, keyed, stable JSON APIs with no
+# page-layout dependency, so a future site redesign can't break this again.
 
 ##### Required Packages #####
 
 library(tidyverse)
-library(rvest)
 library(httr)
+library(jsonlite)
 library(magick)
 
 #####
@@ -34,197 +41,137 @@ myTheme <- theme(legend.position = "none",
 # Mac file path
 setwd("~/discordBot")
 
+##### Config #####
+
+PIER_LAT <- 30.2960
+PIER_LON <- -81.3870
+FORECAST_DAYS <- 4   # today + 3 days ahead
+STEP_HOURS <- 3      # one bar every 3 hours
+
+#####
+
+##### Helpers #####
+
+# 16-point compass direction from a bearing in degrees
+degToCompass <- function(deg) {
+
+  dirs <- c("N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
+            "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW")
+
+  idx <- (floor(((deg %% 360) / 22.5) + 0.5) %% 16) + 1
+
+  return(dirs[idx])
+
+}
+
+# GET + parse an Open-Meteo JSON endpoint, with a clear error on failure
+fetchOpenMeteo <- function(url, label) {
+
+  resp <- tryCatch(
+    GET(url, timeout(20)),
+    error = function(e) stop(paste0("Request failed for ", label, ": ", conditionMessage(e)))
+  )
+
+  if (http_error(resp)) {
+
+    stop(paste0(label, " returned HTTP ", status_code(resp), ": ",
+               content(resp, "text", encoding = "UTF-8")))
+
+  }
+
+  parsed <- fromJSON(content(resp, "text", encoding = "UTF-8"))
+
+  if (is.null(parsed$hourly)) {
+
+    stop(paste0(label, " response had no 'hourly' block -- API contract may have changed"))
+
+  }
+
+  return(parsed$hourly)
+
+}
+
+#####
+
 ##### Surf Forecast Dataframe #####
 
 surfFcstDf <- function() {
-  
-  url <- "https://www.surfguru.com/jacksonville-beach-pier-surf-report"
-  
-  htmlFcst <- read_html(url) |>
-    
-    html_nodes("div.surf-hgt") |>
-    
-    html_text()
-  
-  htmlTime <- read_html(url) |>
-    
-    html_nodes(".forecast-time") |>
-    
-    html_text()
-  
-  skips <- data.frame("skip" = seq(1, 49, 8))
-  
-  timeDF <- htmlTime |>
-    
-    unlist() |>
-    
-    as.data.frame()
-  
-  names(timeDF) <- "time"
-  
-  timeDF$keep <- TRUE
-  
-  for (i in 1:nrow(timeDF)) {
-    
-    if (i %in% skips$skip == TRUE) {
-      
-      timeDF$keep[i] <- FALSE
-      
-    }
-    
+
+  marineUrl <- paste0(
+    "https://marine-api.open-meteo.com/v1/marine",
+    "?latitude=", PIER_LAT,
+    "&longitude=", PIER_LON,
+    "&hourly=swell_wave_height,swell_wave_period,swell_wave_direction",
+    "&timezone=America%2FNew_York",
+    "&forecast_days=", FORECAST_DAYS,
+    "&length_unit=imperial"
+  )
+
+  windUrl <- paste0(
+    "https://api.open-meteo.com/v1/forecast",
+    "?latitude=", PIER_LAT,
+    "&longitude=", PIER_LON,
+    "&hourly=wind_speed_10m,wind_direction_10m",
+    "&wind_speed_unit=mph",
+    "&timezone=America%2FNew_York",
+    "&forecast_days=", FORECAST_DAYS
+  )
+
+  marine <- fetchOpenMeteo(marineUrl, "Open-Meteo Marine API")
+  wind <- fetchOpenMeteo(windUrl, "Open-Meteo Forecast API")
+
+  if (length(marine$time) == 0 || length(wind$time) == 0) {
+
+    stop("Open-Meteo returned an empty forecast series")
+
   }
-  
-  timeDF <- timeDF |>
-    
-    subset(keep == TRUE) |>
-    
-    select(time)
-  
-  fcstDF <- data.frame("time" = timeDF$time,
-                       "fcst" = htmlFcst)
-  
-  fcstDF$index <- rep((1:7), 7)
-  
-  fcstDF$date <- Sys.Date()
-  
-  for (i in 1:nrow(fcstDF)) {
-    
-    if (fcstDF$index[i] == 1) {
-      
-      fcstDF$date[i] <- fcstDF$date[i-1]+1
-      
-    } else {
-      
-      fcstDF$date[i] <- fcstDF$date[i-1]
-      
-    }
-    
+
+  fcstDF <- data.frame(
+    datetime = as.POSIXct(marine$time, format = "%Y-%m-%dT%H:%M", tz = "America/New_York"),
+    swellHt = as.numeric(marine$swell_wave_height),
+    swellPrd = as.numeric(marine$swell_wave_period),
+    swellDirDeg = as.numeric(marine$swell_wave_direction)
+  )
+
+  windDF <- data.frame(
+    datetime = as.POSIXct(wind$time, format = "%Y-%m-%dT%H:%M", tz = "America/New_York"),
+    windSpd = as.numeric(wind$wind_speed_10m),
+    windDirDeg = as.numeric(wind$wind_direction_10m)
+  )
+
+  fcstDF <- inner_join(fcstDF, windDF, by = "datetime")
+
+  if (nrow(fcstDF) == 0) {
+
+    stop("Marine and wind forecast timestamps didn't line up -- no joined rows")
+
   }
-  
+
+  # keep one bar every STEP_HOURS to avoid an overcrowded plot
+  fcstDF <- fcstDF[as.numeric(format(fcstDF$datetime, "%H")) %% STEP_HOURS == 0, ]
+
+  fcstDF$date <- as.Date(fcstDF$datetime)
+  fcstDF$time <- tolower(format(fcstDF$datetime, "%I%p"))
+  fcstDF$time <- sub("^0", "", fcstDF$time)
+  fcstDF$timef <- factor(fcstDF$time, levels = unique(fcstDF$time))
+
+  fcstDF$swellDir <- sapply(fcstDF$swellDirDeg, degToCompass)
+  fcstDF$windDir <- sapply(fcstDF$windDirDeg, degToCompass)
+
   fcstDF <- fcstDF |>
-    
+
     select(date,
            time,
-           fcst)
-  
-  cnvTime <- function(time_str) {
-    
-    if (grepl("am",
-              time_str,
-              ignore.case = TRUE)) {
-      
-      time_str <- gsub("am",
-                       "",
-                       time_str,
-                       ignore.case = TRUE)
-      
-      time_str <- sprintf("%02d:00:00",
-                          as.numeric(time_str))
-      
-    } else if (grepl("pm",
-                     time_str,
-                     ignore.case = TRUE)) {
-      
-      time_str <- gsub("pm",
-                       "",
-                       time_str,
-                       ignore.case = TRUE)
-      
-      time_str <- sprintf("%02d:00:00",
-                          as.numeric(time_str)+12)
-      
-    }
-    
-    return(time_str)
-    
-  }
-  
-  fcstDF$timef <- sapply(fcstDF$time, cnvTime)
-  
-  fcstDF$datetime <- as.POSIXct(paste(fcstDF$date, fcstDF$timef),
-                                format = "%Y-%m-%d %H:%M:%S")
-  
-  fcstDF$flo <- as.numeric(str_extract(fcstDF$fcst, "\\d+"))
-  fcstDF$fhi <- as.numeric(str_extract(fcstDF$fcst, "(?<=-)\\d+"))
-  
-  htmlSwell <- read_html(url) |>
-    
-    html_nodes("div.forecast-swell-primary") |>
-    
-    html_text()
-  
-  swellDF <- htmlSwell |>
-    
-    unlist() |>
-    
-    as.data.frame()
-  
-  names(swellDF) <- "swellFcst"
-  
-  fcstDF$swellFcst <- swellDF$swellFcst
-  
-  for (i in 1:nrow(fcstDF)) {
-    
-    fcstDF$swellHt[i] <- gsub("ft", "", strsplit(fcstDF$swellFcst[i], " ")[[1]][1])
-    fcstDF$swellPrd[i] <- gsub("s", "", strsplit(fcstDF$swellFcst[i], " ")[[1]][2])
-    fcstDF$swellDir[i] <- strsplit(fcstDF$swellFcst[i], " ")[[1]][3]
-    
-  }
-  
-  fcstDF$swellHt <- as.numeric(fcstDF$swellHt)
-  fcstDF$swellPrd <- as.numeric(fcstDF$swellPrd)
-  
-  htmlWindSpd <- read_html(url) |>
-    
-    html_nodes(".wnd-spd") |>
-    
-    html_text()
-  
-  windDF <- htmlWindSpd |>
-    
-    unlist() |>
-    
-    as.data.frame()
-  
-  names(windDF) <- "windSpd"
-  
-  htmlWindDir <- read_html(url) |>
-    
-    html_nodes(".wnd-dir") |>
-    
-    html_text()
-  
-  windDirDF <- htmlWindDir |>
-    
-    unlist() |>
-    
-    as.data.frame()
-  
-  names(windDirDF) <- "windDir"
-  
-  fcstDF$windSpd <- parse_number(windDF$windSpd)
-  fcstDF$windDir <- windDirDF$windDir
-  
-  drows <- duplicated(fcstDF$datetime)
-  
-  fcstDF <- fcstDF[!drows, ]
-  
-  fcstDF <- fcstDF |>
-    
-    select(date,
-           time,
-           datetime,
            timef,
-           fcst,
-           swellFcst,
+           datetime,
            swellHt,
            swellPrd,
            swellDir,
            windSpd,
            windDir)
-  
+
   return(fcstDF)
-  
+
 }
 
 #####
@@ -232,76 +179,72 @@ surfFcstDf <- function() {
 ##### Surf Forecast Plot #####
 
 plotSurfFcst <- function() {
-  
+
   sfdf <- surfFcstDf()
-  
+
   sfp <- ggplot(sfdf,
                 aes(x = timef)) +
-    
+
     geom_bar(aes(weight = swellHt),
              fill = "white") +
-    
-    geom_text(aes(y = swellHt+.1,
-                  label = paste(swellHt,
+
+    geom_text(aes(y = swellHt+.3,
+                  label = paste(round(swellHt, 1),
                                 "ft",
                                 sep = "")),
               color = "white",
               size = 2) +
-    
-    geom_text(aes(y = swellHt-.1,
-                  label = paste(swellPrd,
+
+    geom_text(aes(y = swellHt-.3,
+                  label = paste(round(swellPrd),
                                 "s",
                                 sep = "")),
               color = "#02233F",
               size = 2) +
-    
-    geom_text(aes(y = .25,
-                  label = paste(windSpd,
+
+    geom_text(aes(y = .55,
+                  label = paste(round(windSpd),
                                 "mph",
                                 sep = "")),
               color = "#02233F",
               size = 2) +
-    
-    geom_text(aes(y = .1,
+
+    geom_text(aes(y = .2,
                   label = windDir),
               color = "#02233F",
               size = 2) +
-    
-    facet_wrap(sfdf$date, nrow = 1) +
-    
-    scale_x_discrete(labels = sfdf$time) +
-    
+
+    facet_wrap(~ date, nrow = 1, scales = "free_x") +
+
     labs(x = "Time",
          y = "Swell Height (ft)",
-         caption = "Source: Open-Meteo Marine API | JHCV",
+         caption = "Source: Open-Meteo Marine + Forecast APIs | JHCV",
          subtitle = Sys.Date(),
          title = "Jax Beach Surf Forecast") +
-    
+
     myTheme +
     theme(axis.text.x = element_text(size = 6,
                                      angle = -45),
           panel.grid.major.x = element_blank(),
           axis.ticks.x = element_blank())
-  
-  #p <- ggplotly(sfp)
 
   print("Generating surf forecast plot...")
-  
+
   print("Creating outputs/ directory if missing...")
-  
+
   if (!dir.exists("outputs/weather")) {
-    
+
     dir.create("outputs/weather")
-    
+
   }
-  
+
 print("Saving plot to: outputs/weather/surf_fcst.png")
 
-ggsave("outputs/weather/surf_fcst.png", 
-       plot = sfp, 
-       width = 10, 
-       height = 4, 
-       dpi = 300, 
+ggsave("outputs/weather/surf_fcst.png",
+       plot = sfp,
+       width = 10,
+       height = 4,
+       dpi = 300,
        bg = "transparent")
 
 print("Plot successfully saved!")

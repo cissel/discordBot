@@ -119,6 +119,16 @@ SPY_FEATURES = [
     "gex_chg_5d",                    # rho_dir=-0.024 (kept; gex_b/z21 dropped — near-zero)
     "dix_z21",                       # rho_dir=+0.025
     "dix_chg_5d",                    # rho_dir=+0.030
+    # short_pct / short_pct_chg_5d / short_pct_z21 (FINRA CNMS off-exchange
+    # short volume) TESTED 2026-10-30 and DROPPED: abs(rho_dir) 0.024-0.031
+    # cleared the 0.02 screening bar, but adding them moved WFCV dir_acc/AUC
+    # and the locked 2024+ holdout by less than half a fold's worth of noise
+    # for both Logistic (wfcv_dir_acc 0.5111->0.5111, holdout_auc 0.5466->0.5578,
+    # std=0.0275) and GBM Ensemble (wfcv_dir_acc 0.5032->0.5016, holdout_dir_acc
+    # 0.5262->0.5246). Redundant with dix_z21/dix_chg_5d above — same dark-pool/
+    # short-sale signal family, different source. Raw cache + buildSpyFeatures.py
+    # columns kept (cheap, free data) in case a regime-specific model wants them
+    # later; just not in the production feature list. — tombstoned Run 31
     # Calendar
     "is_friday",                     # rho_dir=+0.023
     # Sector

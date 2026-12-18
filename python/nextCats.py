@@ -16,7 +16,7 @@ games = []
 for i in range(7):
     date_str = (today + timedelta(days=i)).strftime("%Y-%m-%d")
     try:
-        data = client.schedule.get_schedule(date=date_str)
+        data = client.schedule.daily_schedule(date=date_str)
         games.extend(data['games'])
     except:
         pass

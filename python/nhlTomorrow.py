@@ -5,7 +5,7 @@ import csv, os
 
 client = NHLClient()
 tomorrow = (datetime.today() + timedelta(days=1)).strftime('%Y-%m-%d')
-schedule = client.schedule.get_schedule(date=tomorrow)
+schedule = client.schedule.daily_schedule(date=tomorrow)
 
 out_path = os.path.expanduser("~/discordBot/outputs/sports/nhl/gamesTomorrow.csv")
 os.makedirs(os.path.dirname(out_path), exist_ok=True)

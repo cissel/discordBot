@@ -14,9 +14,7 @@ d <- read_csv(file.path(base, "outputs/markets/pnl_ledger_daily.csv"),
 if (nrow(d) == 0) quit(status = 0)
 
 bg <- "#02233F"; txt <- "white"; grid <- "#274066"
-pal <- c("SPY autopilot" = "#2E7BE0", "MM SOXL" = "#E0A02E", "MM TQQQ (RL)" = "#7B4CE0",
-         "MM GME" = "#2E9E4E", "Grid BTC" = "#F7931A", "Grid ETH" = "#8C8CFF", "Vol book (IC)" = "#E0392E",
-         "Grid SOL" = "#14F195")
+pal <- c("SPY autopilot" = "#2E7BE0", "Vol book (IC)" = "#E0392E")
 
 last <- d |> group_by(strategy) |> slice_max(date, n = 1, with_ties = FALSE) |>
   mutate(lab = sprintf("%s  %+.0f", strategy, total))

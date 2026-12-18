@@ -2,7 +2,7 @@ from nhlpy import NHLClient
 import csv
 
 client = NHLClient()
-standings = client.standings.get_standings()
+standings = client.standings.league_standings()
 
 # Group teams by conference and division
 grouped = {}

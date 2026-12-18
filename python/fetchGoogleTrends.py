@@ -22,10 +22,31 @@ import numpy as np
 from pathlib import Path
 from datetime import date
 
+# --- compat shim (2026-11-16): pytrends 4.9.2 (latest release, unmaintained)
+# calls urllib3's Retry(method_whitelist=...), a kwarg removed in urllib3>=2.0
+# (renamed allowed_methods). Without this shim EVERY fetch_with_backoff call
+# raises TypeError immediately, fetch_trends_chunked returns None for every
+# term, and the script below silently writes an all-NaN skeleton over
+# whatever good historical data was already cached - this is exactly what
+# destroyed the 2015-2026 history backing the liquidity_sentiment_study.py
+# Google Trends fear-composite PASS (the strongest finding in the whole
+# structural-edge program) at some point before 2026-11-16. Do not remove
+# this shim unless pytrends is upgraded past this urllib3 incompatibility.
+import urllib3.util.retry as _retry_mod
+if "method_whitelist" not in _retry_mod.Retry.__init__.__code__.co_varnames:
+    _OrigRetry = _retry_mod.Retry
+    class _PatchedRetry(_OrigRetry):
+        def __init__(self, *args, **kwargs):
+            if "method_whitelist" in kwargs:
+                kwargs["allowed_methods"] = kwargs.pop("method_whitelist")
+            super().__init__(*args, **kwargs)
+    _retry_mod.Retry = _PatchedRetry
+
 BASE = Path(__file__).parent.parent
 CACHE = BASE / "outputs" / "markets" / "cache"
 CACHE.mkdir(parents=True, exist_ok=True)
 OUT = CACHE / "google_trends_daily.csv"
+OUT_TMP = CACHE / "google_trends_daily.csv.tmp"
 
 all_dates = pd.date_range("2015-01-01", date.today(), freq="D")
 df_out = pd.DataFrame(index=all_dates)
@@ -156,6 +177,23 @@ except Exception as e:
     df_out["trends_risk_appetite_index"] = np.nan
 
 df_out.index.name = "date"
+
+# --- safety check (2026-11-16): never silently overwrite a good cache with
+# a broken/empty one. If the core fear-index inputs came back essentially
+# all-NaN (fetch failure, e.g. the urllib3 incompatibility above, or a new
+# pytrends/Google block), keep the existing file untouched and fail loudly
+# instead of destroying years of history with a blank skeleton.
+core_cols = ["trends_crash", "trends_recession"]
+core_cov = min(df_out[c].notna().mean() for c in core_cols if c in df_out.columns) if core_cols else 0.0
+MIN_COVERAGE = 0.5
+if core_cov < MIN_COVERAGE:
+    print(f"\n[fetchGoogleTrends] ABORT: core coverage {core_cov:.0%} < {MIN_COVERAGE:.0%} "
+          f"threshold - NOT overwriting {OUT}. Fetch likely failed (check pytrends/urllib3 "
+          f"compat or Google Trends rate limiting). Existing cache left untouched.")
+    df_out.to_csv(OUT_TMP)
+    print(f"  Failed attempt written to {OUT_TMP} for inspection, not promoted.")
+    raise SystemExit(1)
+
 df_out.to_csv(OUT)
 print(f"\n[fetchGoogleTrends] wrote {len(df_out)} rows -> {OUT}")
 print("  Coverage:")

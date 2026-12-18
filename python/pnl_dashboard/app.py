@@ -45,7 +45,7 @@ app = Flask(__name__)
 
 _lock = threading.Lock()
 _state = {"generated_at": None, "ts": 0.0, "account": None, "strategies": [],
-          "daily": [], "error": None}
+          "daily": [], "alpha_daily": [], "error": None}
 
 
 # Market-making bots killed Oct 19 2026 (losing ~$0.27/fill over 6.8k fills),
@@ -130,7 +130,57 @@ def compute_snapshot():
         "cash": float(account.get("cash", 0) or 0),
         "buying_power": float(account.get("buying_power", 0) or 0),
     }
-    return table, daily_rows, acct_out, n_new
+    alpha_daily = _compute_alpha_daily(daily_rows, acct_out["equity"], headers)
+    return table, daily_rows, acct_out, alpha_daily, n_new
+
+
+def _compute_alpha_daily(daily_rows, equity_base, headers):
+    """Quick 'alpha viewer': rolling CUMULATIVE alpha vs SPY over the trading
+    window, shown on its own panel (not overlaid on the P&L chart). Each day,
+    the combined strategy's daily % return is the day-over-day dollar change
+    in the TOTAL (all-live-strategies) cumulative P&L line, expressed as a %
+    of CURRENT account equity (no historical daily equity series to normalize
+    against day-by-day, so this is a known approximation - fine for a quick
+    visual since paper equity is roughly flat day to day relative to the
+    strategies' own P&L swings). SPY's daily % uses the same
+    daily_closes()/_close_on_or_before() forward-fill pnlLedger already uses
+    for mark-to-market, so weekends/holidays line up as zero-change days on
+    both sides instead of producing spurious gaps. Both daily return streams
+    are then COMPOUNDED (not just summed) into cum_strategy_pct/cum_spy_pct,
+    and cum_alpha_pct = cum_strategy_pct - cum_spy_pct is the actual rolling
+    cumulative-alpha series the frontend plots.
+    """
+    if not daily_rows or not equity_base:
+        return []
+    daily_totals = {}
+    for r in daily_rows:
+        daily_totals[r["date"]] = daily_totals.get(r["date"], 0.0) + r["total"]
+    dates = sorted(daily_totals)
+    spy_closes = pl.daily_closes("SPY", dates[0], headers)
+
+    out = []
+    prev_total, prev_spy = None, None
+    cum_strat_mult, cum_spy_mult = 1.0, 1.0
+    for d in dates:
+        cur_total = daily_totals[d]
+        spy_close = pl._close_on_or_before(spy_closes, d)
+        if prev_total is not None and prev_spy is not None and spy_close is not None:
+            strat_pct = (cur_total - prev_total) / equity_base * 100.0
+            spy_pct = (spy_close - prev_spy) / prev_spy * 100.0
+            cum_strat_mult *= (1.0 + strat_pct / 100.0)
+            cum_spy_mult *= (1.0 + spy_pct / 100.0)
+            cum_strat_pct = (cum_strat_mult - 1.0) * 100.0
+            cum_spy_pct = (cum_spy_mult - 1.0) * 100.0
+            out.append({"date": d, "strategy_pct": round(strat_pct, 4),
+                        "spy_pct": round(spy_pct, 4),
+                        "alpha_pct": round(strat_pct - spy_pct, 4),
+                        "cum_strategy_pct": round(cum_strat_pct, 4),
+                        "cum_spy_pct": round(cum_spy_pct, 4),
+                        "cum_alpha_pct": round(cum_strat_pct - cum_spy_pct, 4)})
+        prev_total = cur_total
+        if spy_close is not None:
+            prev_spy = spy_close
+    return out
 
 
 INTRADAY_CSV = os.path.join(pl.OUT, "pnl_dashboard_intraday.csv")
@@ -169,11 +219,11 @@ def _append_intraday(table):
 def _refresh_loop():
     while True:
         try:
-            table, daily_rows, acct, n_new = compute_snapshot()
+            table, daily_rows, acct, alpha_daily, n_new = compute_snapshot()
             with _lock:
                 _state.update(generated_at=dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                                ts=time.time(), account=acct, strategies=table,
-                               daily=daily_rows, error=None)
+                               daily=daily_rows, alpha_daily=alpha_daily, error=None)
             _append_intraday(table)
             print(f"[pnl_dashboard] refreshed ({n_new} new activities, "
                   f"{len(table)} strategies)", file=sys.stderr)
@@ -215,6 +265,7 @@ def api_live():
         "strategies": live,
         "legacy": legacy,
         "daily": snap["daily"],
+        "alpha_daily": snap.get("alpha_daily", []),
     })
 
 
@@ -282,6 +333,12 @@ PAGE = r"""
 </div>
 
 <div class="panel">
+  <h2>Cumulative alpha vs SPY</h2>
+  <canvas id="alphaChart"></canvas>
+  <div class="legend-note" id="alpha-legend-note">Rolling cumulative % return of the combined live strategies (P&amp;L change each day, as % of current account equity, compounded day over day) minus SPY's own compounded close-to-close % return over the same window. Above zero = ahead of buy-and-hold SPY since strategies went live; below zero = behind. Daily cadence - this panel doesn't change with the Full/Today toggle above.</div>
+</div>
+
+<div class="panel">
   <h2>Strategy snapshot</h2>
   <div class="cards" id="cards"></div>
 </div>
@@ -301,10 +358,12 @@ PAGE = r"""
 <script>
 const PALETTE = ["#4C9BE0","#2E9E4E","#C9A6FF","#E0A02E","#D9453D","#2E7BE0","#7B4CE0","#6FE08A","#F2C94C"];
 let chart = null;
+let alphaChart = null;
 let currentView = 'full';
 let lastDaily = [];
 let lastStrategies = [];
 let lastIntraday = { date: null, points: [] };
+let lastAlpha = [];
 const FULL_NOTE = "Click a legend entry to hide/show that strategy. Legacy/manual (pre-launch fills) is excluded from the chart - its P&amp;L is a different order of magnitude and isn't a live strategy.";
 
 function money(x, dp) {
@@ -315,27 +374,32 @@ function money(x, dp) {
 }
 function signClass(x) { return x >= 0 ? "pos" : "neg"; }
 
-function renderChart(datasets, timeUnit, displayFormats) {
+function renderChart(datasets, timeUnit, displayFormats, extraScales) {
   const timeCfg = { unit: timeUnit };
   if (displayFormats) timeCfg.displayFormats = displayFormats;
+  const scales = {
+    x: { type: 'time', time: timeCfg, grid: { color: '#274066' }, ticks: { color: '#cfe3ff' } },
+    y: { grid: { color: '#274066' }, ticks: { color: '#cfe3ff', callback: v => '$' + v } },
+  };
+  if (extraScales) Object.assign(scales, extraScales);
   const cfg = {
-    type: 'line',
     data: { datasets },
     options: {
       animation: false, responsive: true,
       interaction: { mode: 'nearest', axis: 'x', intersect: false },
-      scales: {
-        x: { type: 'time', time: timeCfg, grid: { color: '#274066' }, ticks: { color: '#cfe3ff' } },
-        y: { grid: { color: '#274066' }, ticks: { color: '#cfe3ff', callback: v => '$' + v } },
-      },
+      scales,
       plugins: {
         legend: { labels: { color: '#ffffff' } },
-        tooltip: { callbacks: { label: c => `${c.dataset.label}: $${c.parsed.y.toFixed(2)}` } },
+        tooltip: { callbacks: { label: c => c.dataset.yAxisID === 'y1'
+              ? `${c.dataset.label}: ${c.parsed.y >= 0 ? '+' : ''}${c.parsed.y.toFixed(2)}%`
+              : `${c.dataset.label}: $${c.parsed.y.toFixed(2)}` } },
       },
     },
   };
-  if (chart) { chart.data = cfg.data; chart.options = cfg.options; chart.update('none'); }
-  else { chart = new Chart(document.getElementById('chart'), cfg); }
+  // mixed dataset types (line + bar) and a changing scale set (y1 only on
+  // the full view) are safest recreated fresh rather than reused in place.
+  if (chart) chart.destroy();
+  chart = new Chart(document.getElementById('chart'), cfg);
 }
 
 function buildChartFull(daily, strategies) {
@@ -344,9 +408,9 @@ function buildChartFull(daily, strategies) {
   const order = strategies.map(s => s.strategy);
   const live = order.filter(s => byStrat[s]);
   const datasets = live.map((s, i) => ({
-    label: s, data: byStrat[s], borderColor: PALETTE[i % PALETTE.length],
+    type: 'line', label: s, data: byStrat[s], borderColor: PALETTE[i % PALETTE.length],
     backgroundColor: PALETTE[i % PALETTE.length], borderWidth: 2, pointRadius: 0,
-    tension: 0.15, spanGaps: true, order: 1,
+    tension: 0.15, spanGaps: true, order: 1, yAxisID: 'y',
   }));
 
   // combined TOTAL line: sum of every live strategy's cumulative total per
@@ -356,9 +420,9 @@ function buildChartFull(daily, strategies) {
   live.forEach(s => { byStrat[s].forEach(pt => { sumByDate[pt.x] = (sumByDate[pt.x] || 0) + pt.y; }); });
   const totalData = Object.keys(sumByDate).sort().map(d => ({x: d, y: Math.round(sumByDate[d] * 100) / 100}));
   datasets.unshift({
-    label: 'TOTAL (all live)', data: totalData, borderColor: '#ffffff',
+    type: 'line', label: 'TOTAL (all live)', data: totalData, borderColor: '#ffffff',
     backgroundColor: '#ffffff', borderWidth: 3, pointRadius: 0, tension: 0.15,
-    spanGaps: true, order: 0,
+    spanGaps: true, order: 0, yAxisID: 'y',
   });
 
   renderChart(datasets, 'day');
@@ -372,18 +436,18 @@ function buildChartIntraday(intraday, strategies) {
   const order = strategies.map(s => s.strategy);
   const live = order.filter(s => byStrat[s]);
   const datasets = live.map((s, i) => ({
-    label: s, data: byStrat[s], borderColor: PALETTE[i % PALETTE.length],
+    type: 'line', label: s, data: byStrat[s], borderColor: PALETTE[i % PALETTE.length],
     backgroundColor: PALETTE[i % PALETTE.length], borderWidth: 2, pointRadius: 2,
-    tension: 0.1, spanGaps: true, order: 1,
+    tension: 0.1, spanGaps: true, order: 1, yAxisID: 'y',
   }));
 
   const sumByTs = {};
   live.forEach(s => { byStrat[s].forEach(pt => { sumByTs[pt.x] = (sumByTs[pt.x] || 0) + pt.y; }); });
   const totalData = Object.keys(sumByTs).sort().map(ts => ({x: ts, y: Math.round(sumByTs[ts] * 100) / 100}));
   datasets.unshift({
-    label: 'TOTAL (all live)', data: totalData, borderColor: '#ffffff',
+    type: 'line', label: 'TOTAL (all live)', data: totalData, borderColor: '#ffffff',
     backgroundColor: '#ffffff', borderWidth: 3, pointRadius: 2, tension: 0.1,
-    spanGaps: true, order: 0,
+    spanGaps: true, order: 0, yAxisID: 'y',
   });
 
   renderChart(datasets, 'minute', { minute: 'HH:mm' });
@@ -395,6 +459,47 @@ function buildChartIntraday(intraday, strategies) {
 function updateChart() {
   if (currentView === 'today') buildChartIntraday(lastIntraday, lastStrategies);
   else buildChartFull(lastDaily, lastStrategies);
+}
+
+function buildAlphaChart(rows) {
+  const data = rows.map(r => ({x: r.date, y: r.cum_alpha_pct}));
+  const zero = data.length ? [{x: data[0].x, y: 0}, {x: data[data.length - 1].x, y: 0}] : [];
+  const cfg = {
+    data: {
+      datasets: [
+        {
+          type: 'line', label: 'Cumulative alpha vs SPY', data,
+          borderWidth: 2, pointRadius: 0, tension: 0.1, spanGaps: true, order: 0,
+          fill: { target: 'origin' },
+          segment: {
+            borderColor: ctx => (ctx.p0.parsed.y >= 0 && ctx.p1.parsed.y >= 0) ? '#2E9E4E'
+                              : (ctx.p0.parsed.y <= 0 && ctx.p1.parsed.y <= 0) ? '#D9453D' : '#9fc2e8',
+            backgroundColor: ctx => (ctx.p0.parsed.y >= 0 && ctx.p1.parsed.y >= 0) ? 'rgba(46,158,78,0.25)'
+                              : (ctx.p0.parsed.y <= 0 && ctx.p1.parsed.y <= 0) ? 'rgba(217,69,61,0.25)' : 'rgba(159,194,232,0.15)',
+          },
+        },
+        {
+          type: 'line', label: 'zero', data: zero, borderColor: '#5A7290', borderDash: [4, 4],
+          borderWidth: 1, pointRadius: 0, order: 1, fill: false,
+        },
+      ],
+    },
+    options: {
+      animation: false, responsive: true,
+      interaction: { mode: 'nearest', axis: 'x', intersect: false },
+      scales: {
+        x: { type: 'time', time: { unit: 'day' }, grid: { color: '#274066' }, ticks: { color: '#cfe3ff' } },
+        y: { grid: { color: '#274066' }, ticks: { color: '#cfe3ff', callback: v => (v >= 0 ? '+' : '') + v + '%' } },
+      },
+      plugins: {
+        legend: { display: false },
+        tooltip: { callbacks: { label: c => c.dataset.label === 'zero' ? null
+              : `cumulative alpha: ${c.parsed.y >= 0 ? '+' : ''}${c.parsed.y.toFixed(2)}%` } },
+      },
+    },
+  };
+  if (alphaChart) alphaChart.destroy();
+  alphaChart = new Chart(document.getElementById('alphaChart'), cfg);
 }
 
 function setView(v) {
@@ -454,7 +559,9 @@ function render(d) {
 
   lastDaily = d.daily;
   lastStrategies = d.strategies;
+  lastAlpha = d.alpha_daily || [];
   updateChart();
+  buildAlphaChart(lastAlpha);
 }
 
 async function poll() {

@@ -728,6 +728,43 @@ def build_features():
         print("    [warn] vix_term_history.csv not found "
               "-- run python/fetchVixTermHistory.py to populate")
 
+    # ── 15b. Off-exchange short volume (FINRA CNMS, free, 2018-08-present) ────
+    # Proxy for dark-pool/wholesaler short-sale pressure in SPY. NOT total
+    # short interest -- it's the share of off-exchange (TRF/ADF) volume that
+    # was sold short each day. Complements dix (section 14) which is a
+    # dollar-weighted short-sale ratio across the S&P 500 basket; this one is
+    # SPY-specific and sourced independently (FINRA vs SqueezeMetrics).
+    print("  building short-sale volume features...")
+    shvol_path = os.path.expanduser(
+        "~/discordBot/outputs/markets/cache/spy_short_volume_daily.csv"
+    )
+    if os.path.exists(shvol_path):
+        sv = pd.read_csv(shvol_path, parse_dates=["date"]).set_index("date").sort_index()
+        sv.index = pd.to_datetime(sv.index)
+
+        sv["short_pct_z21"]    = ((sv["short_pct"] - sv["short_pct"].rolling(21).mean())
+                                  / sv["short_pct"].rolling(21).std())
+        sv["short_pct_chg_5d"] = sv["short_pct"].diff(5)
+        # Short-exempt share: spikes when Reg SHO Rule 201 (short-sale circuit
+        # breaker) is active on SPY, i.e. after a 10% intraday decline from
+        # prior close -- rare for SPY, but a clean stress flag when nonzero.
+        sv["short_exempt_ratio"] = (sv["short_exempt_volume"]
+                                     / sv["short_volume"].replace(0, np.nan))
+
+        SV_COLS = ["short_pct", "short_pct_z21", "short_pct_chg_5d", "short_exempt_ratio"]
+        for col in SV_COLS:
+            if col in sv.columns:
+                # Dense series (2018-08+) -- plain reindex, no ffill needed
+                df[col] = sv[col].reindex(df.index)
+
+        print(f"    short volume cache rows: {len(sv)}, "
+              f"range: {sv.index[0].date()} to {sv.index[-1].date()}")
+        sv_cov = df["short_pct"].notna().mean()
+        print(f"    short_pct coverage in spy_features: {sv_cov*100:.1f}%")
+    else:
+        print("    [warn] spy_short_volume_daily.csv not found "
+              "-- run python/fetchShortVolumeDaily.py to populate")
+
     # ── 16. Market regime label (rule-based, for regime-split models) ──────────
     # Three regimes derived purely from lagged data — no leakage:
     #   bull  = low VIX (< p33) AND price above both 50d and 200d MA

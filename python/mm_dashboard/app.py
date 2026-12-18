@@ -386,12 +386,22 @@ def symbol_live_stats(symbol):
     one symbol - used for the per-ticker realized/unrealized readouts in the
     live dashboard view. Same roll-forward-from-cached-history technique as
     avgcost_state_at_global_anchor, just anchored to wall-clock 'now' instead
-    of a shared cross-symbol timestamp."""
+    of a shared cross-symbol timestamp. If this symbol has an active reset
+    marker (see get_trial_start), realized/unrealized are shown relative to
+    that reset point, not since inception - position/avg_cost/mid are always
+    the true current values regardless (a reset only changes the displayed
+    P&L zero-point, never the real position)."""
     now_epoch = time.time()
     now_ts = pd.Timestamp.now(tz="UTC")
     avgcost_df = compute_avgcost_series(symbol)
     position, avg_cost, realized, mid = avgcost_state_at_global_anchor(symbol, avgcost_df, now_ts, now_epoch)
     unrealized = position * (mid - avg_cost) if mid is not None else 0.0
+    baseline = reset_baseline_for_symbol(symbol)
+    if baseline is not None:
+        realized_baseline, total_baseline = baseline
+        unrealized_baseline = total_baseline - realized_baseline
+        realized -= realized_baseline
+        unrealized -= unrealized_baseline
     return {
         "position": position, "avg_cost": avg_cost,
         "realized_pnl": realized, "unrealized_pnl": unrealized, "mid": mid,
@@ -747,6 +757,96 @@ def _build_symbol_pnl_curve_uncached(symbol, window_minutes):
     return {"history": hist_points, "tail": tail}
 
 
+_RESET_BASELINE_CACHE = {}  # (symbol, trial_start) -> (fills_csv_mtime, (realized_baseline, total_baseline))
+
+
+def get_trial_start(symbol):
+    """Reset point for a symbol's DISPLAYED P&L, read from
+    outputs/markets/mm_rl_trial_marker.json if present and matching this
+    symbol. Display-only concept - does not touch the fills log or any
+    underlying P&L computation. Returns None (no reset, full history shown,
+    unchanged default behavior) if no marker matches."""
+    marker_path = os.path.expanduser("~/discordBot/outputs/markets/mm_rl_trial_marker.json")
+    if not os.path.exists(marker_path):
+        return None
+    try:
+        with open(marker_path) as f:
+            marker = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if marker.get("symbol") != symbol:
+        return None
+    return pd.Timestamp(marker["trial_start_utc"])
+
+
+def reset_baseline_for_symbol(symbol):
+    """(realized_pnl, total_pnl) AT this symbol's trial-start marker.
+
+    IMPORTANT: computed by directly replaying load_full_fills() filtered to
+    <= trial_start, NOT via state_at_global_anchor/avgcost_state_at_global_anchor
+    - those two are built to roll a cached series FORWARD from its own last
+    timestamp to a LATER anchor (e.g. "now"), and give WRONG results if
+    handed an anchor time that falls BEFORE the data's current tail (as a
+    fixed historical reset point does, once the trial has been running for
+    any length of time) - confirmed live 2026-10-30: they returned position
+    38 (cash-cumsum path) vs position 0 (avgcost path) at the same instant,
+    a self-contradiction, because avgcost_state_at_global_anchor silently
+    takes compute_avgcost_series(...).iloc[-1] (effectively "now") as its
+    starting point whenever conditions make it skip the forward-roll branch,
+    regardless of whether the requested anchor is actually in the past.
+    Replaying fills <=trial_start directly sidesteps that entirely: both the
+    cash-cumsum and avg-cost readings are computed from the exact same
+    filtered dataframe, so they also serve as a mutual consistency check
+    (both should give position=0 if the account was flat before the trial,
+    as confirmed here: 0.0/0.0 agreement, -$1,485.60 both ways)."""
+    trial_start = get_trial_start(symbol)
+    if trial_start is None:
+        return None
+    path = fills_log_path(symbol)
+    mtime = os.path.getmtime(path) if os.path.exists(path) else 0
+    cache_key = (symbol, trial_start)
+    cached = _RESET_BASELINE_CACHE.get(cache_key)
+    if cached is not None and cached[0] == mtime:
+        return cached[1]
+    fills = load_full_fills(symbol)
+    fills_before = fills[fills["timestamp"] <= trial_start]
+    if fills_before.empty:
+        result = (0.0, 0.0)
+    else:
+        fill_state = cumulative_fill_state(fills_before)
+        last = fill_state.iloc[-1]
+        position, cash_pnl = float(last["position"]), float(last["cash_pnl"])
+        mid = find_mid_at_or_before(symbol, trial_start.timestamp())
+        if mid is None:
+            mid = 0.0
+        total_baseline = cash_pnl + position * mid
+        avgcost_pos, avgcost_cost, avgcost_realized = 0.0, 0.0, 0.0
+        for row in fills_before.itertuples(index=False):
+            avgcost_pos, avgcost_cost, avgcost_realized = apply_fill_avgcost(
+                avgcost_pos, avgcost_cost, avgcost_realized, row.side, float(row.qty), float(row.price))
+        result = (avgcost_realized, total_baseline)
+    _RESET_BASELINE_CACHE[cache_key] = (mtime, result)
+    return result
+
+
+def _apply_symbol_reset(curve, symbol):
+    """Subtract this symbol's reset baseline (if any) from every point in a
+    build_symbol_pnl_curve result's history+tail. No-op (returns curve
+    unchanged) if the symbol has no active trial marker."""
+    baseline = reset_baseline_for_symbol(symbol)
+    if baseline is None:
+        return curve
+    realized_baseline, total_baseline = baseline
+    unrealized_baseline = total_baseline - realized_baseline
+    for series_name in ("history", "tail"):
+        for pt in curve.get(series_name, []):
+            if "realized_pnl" in pt:
+                pt["realized_pnl"] = pt["realized_pnl"] - realized_baseline
+            if "unrealized_pnl" in pt:
+                pt["unrealized_pnl"] = pt["unrealized_pnl"] - unrealized_baseline
+    return curve
+
+
 @app.route("/api/symbol_equity")
 def api_symbol_equity():
     """Per-ticker realized/unrealized P&L history, for the panel under each
@@ -757,10 +857,12 @@ def api_symbol_equity():
     window_minutes_raw = request.args.get("window", "480")
     window_minutes = None if window_minutes_raw == "all" else int(window_minutes_raw)
     curve = build_symbol_pnl_curve(symbol, window_minutes)
+    curve = _apply_symbol_reset(dict(curve), symbol)
     return jsonify({
         "symbol": symbol,
         "history": curve["history"],
         "tail": curve["tail"],
+        "reset_at": get_trial_start(symbol).isoformat() if get_trial_start(symbol) is not None else None,
         "server_time": pd.Timestamp.utcnow().isoformat(),
     })
 
@@ -781,13 +883,27 @@ def api_equity():
     window_minutes_raw = request.args.get("window", "480")
     window_minutes = None if window_minutes_raw == "all" else int(window_minutes_raw)
     curve = build_mm_pnl_curve(window_minutes)
+    # subtract SOXL's reset baseline (if an active trial marker exists) from
+    # the combined total/realized series - TQQQ/GME have no marker so their
+    # (currently flat/inactive) contribution is left untouched.
+    soxl_baseline = reset_baseline_for_symbol("SOXL")
+    history, tail = list(curve["history"]), list(curve["tail"])
+    realized_history, realized_tail = list(curve["realized_history"]), list(curve["realized_tail"])
+    if soxl_baseline is not None:
+        _, total_baseline = soxl_baseline
+        realized_baseline, _ = soxl_baseline
+        history = [{**pt, "pnl": pt["pnl"] - total_baseline} for pt in history]
+        tail = [{**pt, "pnl": pt["pnl"] - total_baseline} for pt in tail]
+        realized_history = [{**pt, "realized_pnl": pt["realized_pnl"] - realized_baseline} for pt in realized_history]
+        realized_tail = [{**pt, "realized_pnl": pt["realized_pnl"] - realized_baseline} for pt in realized_tail]
     return jsonify({
-        "history": curve["history"],
-        "tail": curve["tail"],
+        "history": history,
+        "tail": tail,
         "day_start_pnl": curve["day_start_pnl"],
-        "realized_history": curve["realized_history"],
-        "realized_tail": curve["realized_tail"],
+        "realized_history": realized_history,
+        "realized_tail": realized_tail,
         "live_poller_alive": live_poller_alive(),
+        "reset_at": get_trial_start("SOXL").isoformat() if soxl_baseline is not None else None,
         "server_time": pd.Timestamp.utcnow().isoformat(),
     })
 

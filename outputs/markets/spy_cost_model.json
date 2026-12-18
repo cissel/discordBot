@@ -1,114 +1,114 @@
 {
-  "generated": "2026-10-19T04:06:43",
+  "generated": "2026-12-01T09:00:46",
   "quotes_span": [
     "2026-06-24",
-    "2026-10-16"
+    "2026-11-30"
   ],
-  "quote_minutes": 31516,
+  "quote_minutes": 41653,
   "overall_half_spread_bps": {
-    "median": 0.122,
-    "p75": 0.141,
-    "p95": 0.179
+    "median": 0.126,
+    "p75": 0.149,
+    "p95": 0.218
   },
   "half_spread_by_day_vol_tercile": {
-    "low_mid_vol_days": 0.115,
-    "high_vol_days": 0.141
+    "low_mid_vol_days": 0.117,
+    "high_vol_days": 0.156
   },
   "slippage_allowance_bps": 0.0,
   "buckets": {
     "open 0-5m": {
       "bucket": "open 0-5m",
       "window": "09:30-09:35",
-      "n_minutes": 405,
-      "half_spread_median_bps": 0.155,
-      "half_spread_p75_bps": 0.192,
-      "half_spread_p95_bps": 0.253,
-      "recommended_per_side_bps": 0.155,
-      "conservative_per_side_bps": 0.192
+      "n_minutes": 535,
+      "half_spread_median_bps": 0.165,
+      "half_spread_p75_bps": 0.213,
+      "half_spread_p95_bps": 0.298,
+      "recommended_per_side_bps": 0.165,
+      "conservative_per_side_bps": 0.213
     },
     "open 5-30m": {
       "bucket": "open 5-30m",
       "window": "09:35-10:00",
-      "n_minutes": 2025,
-      "half_spread_median_bps": 0.133,
-      "half_spread_p75_bps": 0.153,
-      "half_spread_p95_bps": 0.191,
-      "recommended_per_side_bps": 0.133,
-      "conservative_per_side_bps": 0.153
+      "n_minutes": 2675,
+      "half_spread_median_bps": 0.138,
+      "half_spread_p75_bps": 0.165,
+      "half_spread_p95_bps": 0.253,
+      "recommended_per_side_bps": 0.138,
+      "conservative_per_side_bps": 0.165
     },
     "morning": {
       "bucket": "morning",
       "window": "10:00-12:00",
-      "n_minutes": 9720,
-      "half_spread_median_bps": 0.127,
-      "half_spread_p75_bps": 0.148,
-      "half_spread_p95_bps": 0.189,
-      "recommended_per_side_bps": 0.127,
-      "conservative_per_side_bps": 0.148
+      "n_minutes": 12840,
+      "half_spread_median_bps": 0.131,
+      "half_spread_p75_bps": 0.157,
+      "half_spread_p95_bps": 0.231,
+      "recommended_per_side_bps": 0.131,
+      "conservative_per_side_bps": 0.157
     },
     "midday": {
       "bucket": "midday",
       "window": "12:00-14:00",
-      "n_minutes": 9657,
-      "half_spread_median_bps": 0.123,
-      "half_spread_p75_bps": 0.14,
-      "half_spread_p95_bps": 0.172,
-      "recommended_per_side_bps": 0.123,
-      "conservative_per_side_bps": 0.14
+      "n_minutes": 12777,
+      "half_spread_median_bps": 0.126,
+      "half_spread_p75_bps": 0.148,
+      "half_spread_p95_bps": 0.209,
+      "recommended_per_side_bps": 0.126,
+      "conservative_per_side_bps": 0.148
     },
     "afternoon": {
       "bucket": "afternoon",
       "window": "14:00-15:30",
-      "n_minutes": 7279,
-      "half_spread_median_bps": 0.117,
-      "half_spread_p75_bps": 0.134,
-      "half_spread_p95_bps": 0.164,
-      "recommended_per_side_bps": 0.117,
-      "conservative_per_side_bps": 0.134
+      "n_minutes": 9616,
+      "half_spread_median_bps": 0.12,
+      "half_spread_p75_bps": 0.141,
+      "half_spread_p95_bps": 0.206,
+      "recommended_per_side_bps": 0.12,
+      "conservative_per_side_bps": 0.141
     },
     "last 30m": {
       "bucket": "last 30m",
       "window": "15:30-15:55",
-      "n_minutes": 2025,
-      "half_spread_median_bps": 0.107,
-      "half_spread_p75_bps": 0.123,
-      "half_spread_p95_bps": 0.152,
-      "recommended_per_side_bps": 0.107,
-      "conservative_per_side_bps": 0.123
+      "n_minutes": 2675,
+      "half_spread_median_bps": 0.109,
+      "half_spread_p75_bps": 0.127,
+      "half_spread_p95_bps": 0.171,
+      "recommended_per_side_bps": 0.109,
+      "conservative_per_side_bps": 0.127
     },
     "last 5m": {
       "bucket": "last 5m",
       "window": "15:55-16:00",
-      "n_minutes": 405,
-      "half_spread_median_bps": 0.098,
-      "half_spread_p75_bps": 0.112,
-      "half_spread_p95_bps": 0.14,
-      "recommended_per_side_bps": 0.098,
-      "conservative_per_side_bps": 0.112
+      "n_minutes": 535,
+      "half_spread_median_bps": 0.1,
+      "half_spread_p75_bps": 0.116,
+      "half_spread_p95_bps": 0.146,
+      "recommended_per_side_bps": 0.1,
+      "conservative_per_side_bps": 0.116
     }
   },
   "autopilot_fills": {
-    "fills": 124,
+    "fills": 145,
     "first": "2026-05-26",
-    "last": "2026-10-16",
-    "share_in_first_5min": 0.613,
+    "last": "2026-11-18",
+    "share_in_first_5min": 0.538,
     "slip_vs_bar_vwap": {
-      "n": 123,
-      "mean_bps": -0.08,
+      "n": 144,
+      "mean_bps": 0.0,
       "median_bps": -0.09,
-      "p75_bps": 1.62
+      "p75_bps": 1.5
     },
     "slip_vs_open_print": {
-      "n": 123,
-      "mean_bps": 0.2,
-      "median_bps": -3.47,
-      "p75_bps": 7.6
+      "n": 144,
+      "mean_bps": -2.59,
+      "median_bps": -2.82,
+      "p75_bps": 12.93
     },
     "shortfall_vs_signal_close": {
-      "n": 75,
-      "mean_bps": 17.9,
-      "median_bps": 15.29,
-      "p75_bps": 39.38
+      "n": 96,
+      "mean_bps": 9.05,
+      "median_bps": 14.69,
+      "p75_bps": 39.77
     }
   },
   "legacy_assumptions_bps_per_side": {

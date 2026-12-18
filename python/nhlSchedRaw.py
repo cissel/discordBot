@@ -4,7 +4,7 @@ import csv
 
 client = NHLClient()
 today = datetime.today().strftime('%Y-%m-%d')
-schedule = client.schedule.get_schedule(date=today)
+schedule = client.schedule.daily_schedule(date=today)
 
 output_path = "~/discordBot/outputs/sports/nhl/nhlSchedRaw.csv"
 

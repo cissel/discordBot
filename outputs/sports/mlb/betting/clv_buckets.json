@@ -1,13 +1,13 @@
 {
- "computed_at": "2026-10-22T14:29:28",
+ "computed_at": "2026-10-28T14:55:39",
  "min_n": 50,
  "min_t": 2.0,
  "buckets": {
   "upcoming_games_odds|draftkings_devig": {
-   "n": 152,
-   "avg_clv": 0.0030441176063842846,
-   "t": 1.6321898755767628,
-   "pct_beat": 0.3355263157894737,
+   "n": 156,
+   "avg_clv": 0.0033388392062344363,
+   "t": 1.8027895132095337,
+   "pct_beat": 0.3333333333333333,
    "status": "FAIL"
   },
   "upcoming_games_odds|espn_bpi": {
@@ -18,17 +18,17 @@
    "status": "PASS"
   },
   "upcoming_games_odds|no_model": {
-   "n": 22,
-   "avg_clv": -0.006985218558317791,
-   "t": -0.6146085344218627,
-   "pct_beat": 0.3181818181818182,
+   "n": 23,
+   "avg_clv": -0.007163000234943484,
+   "t": -0.6594921611223417,
+   "pct_beat": 0.30434782608695654,
    "status": "UNPROVEN"
   },
   "props_odds|mlbapi_poisson": {
-   "n": 8551,
-   "avg_clv": -0.00022188996350550898,
-   "t": -0.8939958236284055,
-   "pct_beat": 0.28581452461700385,
+   "n": 8810,
+   "avg_clv": 2.320137143582969e-05,
+   "t": 0.09514217607102571,
+   "pct_beat": 0.2929625425652667,
    "status": "FAIL"
   },
   "props_odds|no_espn_match": {

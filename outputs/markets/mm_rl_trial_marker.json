@@ -1,0 +1,5 @@
+{
+  "trial_start_utc": "2026-11-17T14:30:00.000000+00:00",
+  "symbol": "SOXL",
+  "model": "python/rl/models/ppo_mm_mixed_1000000.zip"
+}
