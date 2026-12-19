@@ -164,6 +164,9 @@ class BotClient(discord.Client):
     def __init__(self):
         super().__init__(intents=intents)
         self.tree = app_commands.CommandTree(self)
+        self._workers: dict[str, asyncio.Task] = {}
+        self._stopping = False
+        self._last_health = None
 
     async def setup_hook(self):
         from commands import register_commands
@@ -199,19 +202,75 @@ class BotClient(discord.Client):
             print(f"[warn] sync failed: {e}")
 
     async def on_ready(self):
-        print(f"Online as {self.user}", flush=True)
-        ch = self.get_channel(TEST_ENV_CHANNEL_ID)
-        if ch:
-            await ch.send("going online!")
-        asyncio.create_task(self._dj_warmup())
-        asyncio.create_task(self._snapshot_invites())
-        asyncio.create_task(self._launch_alert_loop())
-        asyncio.create_task(self._flight_watch_loop())
-        asyncio.create_task(self._meteor_shower_alert_loop())
-        asyncio.create_task(self._hurricane_alert_loop())
-        asyncio.create_task(self._daily_ball_loop())
-        asyncio.create_task(self._restore_scorebug_watches())
-        self._log_voice_snapshot("join")
+        if self._stopping:
+            return
+        first = not self._workers
+        # No await between checking the registry and registering every task.
+        # READY may repeat after a gateway reconnect; one-shots stay recorded.
+        def report_failure(task):
+            if not task.cancelled() and (exc := task.exception()) is not None:
+                print(f"[worker] {task.get_name()} failed: {exc!r}")
+
+        for fn in (self._launch_alert_loop, self._flight_watch_loop,
+                   self._meteor_shower_alert_loop, self._hurricane_alert_loop,
+                   self._daily_ball_loop, self._pipeline_health_loop,
+                   self._dj_warmup, self._snapshot_invites, self._restore_scorebug_watches):
+            key = fn.__name__
+            previous = self._workers.get(key)
+            if previous is not None and (not key.endswith('_loop') or not previous.done()):
+                continue
+            task = asyncio.create_task(fn(), name=key)
+            self._workers[key] = task
+            task.add_done_callback(report_failure)
+        if first:
+            print(f"Online as {self.user}")
+            self._log_voice_snapshot("join")
+            ch = self.get_channel(TEST_ENV_CHANNEL_ID)
+            if ch and hasattr(ch, "send"):
+                await ch.send("going online!")
+
+    async def _check_health(self, audit=None):
+        try:
+            if audit is None:
+                from pipeline_health import run_health
+                audit = run_health
+            issues, _ = await asyncio.to_thread(audit)
+        except Exception as exc:
+            print(f"[pipeline-health] audit failed: {exc!r}")
+            issues = [f"Audit failed ({type(exc).__name__}); check bot.log"]
+        current = tuple(sorted(issues))
+        print(f"[pipeline-health] {len(current)} issues")
+        if current == self._last_health:
+            return
+        if current or self._last_health:
+            ch = self.get_channel(TEST_ENV_CHANNEL_ID)
+            if not ch or not hasattr(ch, 'send'):
+                print('[pipeline-health] test-env unavailable; retry next check')
+                return
+            text = ('**Pipeline health**\n' + '\n'.join(f'• {s}' for s in current)
+                    if current else '**Pipeline health:** all monitored checks recovered.')
+            await ch.send(text[:1810] + '\n`outputs/metrics/pipeline_health.json`')
+        self._last_health = current
+
+    async def _pipeline_health_loop(self):
+        from datetime import timedelta
+        from zoneinfo import ZoneInfo
+        eastern = ZoneInfo('America/New_York')
+        await asyncio.sleep(45)
+        while not self.is_closed():
+            try:
+                await self.wait_until_ready()
+                await self._check_health()
+            except Exception as exc:
+                print(f"[pipeline-health] delivery failed: {exc!r}")
+                await asyncio.sleep(900)
+                continue
+            # Check after preclose inputs and after the 16:55 ledger, even across DST.
+            now = datetime.now(eastern)
+            due = min(dt for days in (0, 1) for h, m in ((14, 45), (17, 15))
+                      if (dt := (now + timedelta(days=days)).replace(
+                          hour=h, minute=m, second=0, microsecond=0)) > now)
+            await asyncio.sleep(max(1, due.timestamp() - now.timestamp()))
 
     async def on_interaction(self, interaction: discord.Interaction):
         _append_command_usage(interaction)
@@ -1056,13 +1115,22 @@ class BotClient(discord.Client):
         print("[dailyBall] posted to #ball", flush=True)
 
     async def close(self):
-        ch = self.get_channel(TEST_ENV_CHANNEL_ID)
-        if ch:
-            print("sending goodbye message")
-            await ch.send("going offline!")
-            await asyncio.sleep(1)
-        self._log_voice_snapshot("leave")
-        await super().close()
+        if self._stopping:
+            return
+        self._stopping = True
+        for task in self._workers.values():
+            task.cancel()
+        await asyncio.gather(*self._workers.values(), return_exceptions=True)
+        try:
+            if self._workers:
+                self._log_voice_snapshot("leave")
+                ch = self.get_channel(TEST_ENV_CHANNEL_ID)
+                if ch and hasattr(ch, "send"):
+                    await asyncio.wait_for(ch.send("going offline!"), timeout=5)
+        except Exception as exc:
+            print(f"[shutdown] notification failed: {exc!r}")
+        finally:
+            await super().close()
 
 
 # -- run ------------------------------------------------------------------------

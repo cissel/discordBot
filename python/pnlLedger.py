@@ -15,7 +15,9 @@ rather than from each bot's self-reported logs.
 Note: the MM bots (SOXL/TQQQ/GME) and crypto grid bots (BTC/ETH/SOL) were
 killed/flattened Oct 19 2026. Their fills are explicitly dropped (not even
 bucketed as legacy) via DROPPED_SYMBOLS so they no longer appear in the
-table, the daily MTM series, or the R chart. Sportsbook +EV rows were also
+table, daily MTM series, or R chart. SOXL fills at or after the RL trial
+marker are a separate paper experiment, excluded from LIVE TOTAL.
+Sportsbook +EV rows were also
 removed from this ledger; those are tracked by the separate bets-recap cron
 jobs instead.
 
@@ -89,8 +91,8 @@ STRATEGIES = {
 LEGACY = "legacy/manual"
 
 # MM bots (SOXL/TQQQ/GME) and crypto grid bots (BTC/ETH/SOL) were killed and
-# flattened Oct 19 2026. Their fills are dropped entirely before book-building
-# (not bucketed as legacy) so they never appear in the table or the R chart.
+# flattened Oct 19 2026. Keep retired turnover only for fee allocation;
+# SOXL has a new, independent book starting at the trial marker.
 DROPPED_SYMBOLS = {"SOXL", "TQQQ", "GME", "BTC/USD", "ETH/USD", "SOL/USD"}
 
 # Options (OCC symbols like SPY261120P00700000). The vol book trades SPY iron
@@ -180,7 +182,7 @@ def refresh_fills(headers, max_pages=400):
     first run walks back to CACHE_START. Alpaca paper DOES charge regulatory
     fees on stock sells and crypto pair fees, so fees are part of real P&L.
     Fills for DROPPED_SYMBOLS (killed MM/grid bots) are cached like everything
-    else but filtered out by the caller before book-building."""
+    else but excluded from reporting by build_books unless attributed to a trial."""
     cached = load_fill_cache()
     new = []
     for kind in ("FILL", "FEE", "CFEE"):
@@ -322,7 +324,39 @@ class Book:
         self.avg_by_day[day] = self.avg
 
 
-def build_books(acts):
+TRIAL_MARKER = os.path.join(OUT, "mm_rl_trial_marker.json")
+TRIAL = "SOXL RL trial"
+
+
+def _utc(ts):
+    stamp = dt.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    if stamp.tzinfo is None:
+        raise ValueError("expected timezone-aware timestamp")
+    return stamp.astimezone(dt.timezone.utc)
+
+
+def load_trial_start():
+    with open(TRIAL_MARKER) as f:
+        marker = json.load(f)
+    if (not isinstance(marker, dict) or marker.get("symbol") != "SOXL"
+            or not isinstance(marker.get("trial_start_utc"), str)):
+        raise ValueError("expected SOXL trial marker")
+    return _utc(marker["trial_start_utc"])
+
+
+def uncovered_dropped_symbols(acts, positions, trial_start):
+    """Flag new retired-symbol fills and open positions without a trial book."""
+    since = trial_start or dt.datetime.min.replace(tzinfo=dt.timezone.utc)
+    active = {f["symbol"] for f in acts if f.get("activity_type", "FILL") == "FILL"
+              and f["symbol"] in DROPPED_SYMBOLS and _utc(f["transaction_time"]) >= since}
+    uncovered = {sym for sym in DROPPED_SYMBOLS if float(positions.get(sym, {}).get("qty", 0))}
+    if trial_start and "SOXL" in active:
+        uncovered.discard("SOXL")
+        active.remove("SOXL")
+    return sorted(uncovered | active)
+
+
+def build_books(acts, trial_start=None):
     """Returns {strategy: {symbol: Book}} with launch-date attribution.
     One continuous book per (strategy, symbol); fills before a strategy's
     launch go to the legacy bucket. Fees are attributed after fills:
@@ -330,6 +364,7 @@ def build_books(acts):
       CFEE USD (no symbol)        -> crypto books by share of notional that day
       FEE REG/TAF (stock sells)   -> stock books by share of sell proceeds that day
       FEE CAT (per-trade)         -> stock books by share of notional that day
+      FEE OCC/ORF                 -> option notional; paired REG/TAF by option sales
     """
     books = defaultdict(dict)
     acts = sorted(acts, key=lambda r: r["id"])
@@ -339,6 +374,11 @@ def build_books(acts):
         sym = f["symbol"]
         ts = f["transaction_time"]
         strat, launch = _strategy_for(sym)
+        if sym in DROPPED_SYMBOLS:
+            if sym != "SOXL" or trial_start is None or _utc(ts) < trial_start:
+                strat = "_retired"
+            else:
+                strat = TRIAL
         if launch and ts[:10] < launch:
             strat = LEGACY
         bk = books[strat].get(sym)
@@ -355,7 +395,13 @@ def build_books(acts):
                 leg.qty_by_day[launch] = 0.0
         bk.apply(ts, f["side"], float(f["qty"]), float(f["price"]) * _mult(sym))
 
-    all_books = [(s, sym, b) for s, d in books.items() for sym, b in d.items()]
+    # Retired turnover still belongs in the denominator for pooled fees.
+    all_books = [(sym, b) for d in books.values() for sym, b in d.items()]
+    stocks = [b for sym, b in all_books if "/" not in sym and not OPTION_RE.match(sym)]
+    options = [b for sym, b in all_books if OPTION_RE.match(sym)]
+    crypto = [b for sym, b in all_books if "/" in sym]
+    # Option REG/TAF share the exact settlement timestamp with ORF.
+    option_batches = {f["transaction_time"] for f in acts if f.get("sub_type") == "ORF"}
     for f in acts:
         t = f.get("activity_type", "FILL")
         if t == "FILL":
@@ -372,11 +418,21 @@ def build_books(acts):
                 tgt.coin_fee(ts, q, p)
             continue
         if t == "CFEE":
-            pool = [(b, b.notional_by_day.get(day, 0.0)) for s, sm, b in all_books if "/" in sm]
-        elif f.get("sub_type") == "CAT":
-            pool = [(b, b.notional_by_day.get(day, 0.0)) for s, sm, b in all_books if "/" not in sm]
-        else:  # REG / TAF
-            pool = [(b, b.sell_proceeds_by_day.get(day, 0.0)) for s, sm, b in all_books if "/" not in sm]
+            pool = [(b, b.notional_by_day.get(day, 0.0)) for b in crypto]
+        else:
+            # Alpaca's activity ID carries the trade date; created_at can
+            # be the next UTC day (even Saturday for Friday stock fees).
+            if re.match(r"^\d{8}", f["id"]):
+                day = dt.date.fromisoformat(f["id"][:8]).isoformat()
+                ts = day + ts[10:]
+            kind = f.get("sub_type")
+            if kind in ("OCC", "ORF"):
+                pool = [(b, b.notional_by_day.get(day, 0.0)) for b in options]
+            elif kind == "CAT":
+                pool = [(b, b.notional_by_day.get(day, 0.0)) for b in stocks]
+            else:
+                owners = options if f["transaction_time"] in option_batches else stocks
+                pool = [(b, b.sell_proceeds_by_day.get(day, 0.0)) for b in owners]
         tot = sum(w for _, w in pool)
         if tot <= 0 or usd == 0:
             # no activity that day to attribute to: park it on legacy
@@ -385,6 +441,7 @@ def build_books(acts):
         for b, w in pool:
             if w > 0:
                 b.fee(ts, usd * w / tot)
+    books.pop("_retired", None)
     return books
 
 
@@ -498,16 +555,19 @@ def main(argv=None):
 
     headers = alpaca_headers()
     fills, n_new = refresh_fills(headers)
-    fills = [f for f in fills if f.get("symbol") not in DROPPED_SYMBOLS]
+    try:
+        trial_start = load_trial_start()
+    except (OSError, ValueError):
+        trial_start = None
     positions = get_positions(headers)
     account = get_account(headers)
     today = dt.date.today().isoformat()
     now = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
 
-    books = build_books(fills)
+    books = build_books(fills, trial_start)
     reconcile_to_broker(books, positions)
     order = [s for s, _ in STRATEGIES.values()] + [VOL_BOOK[0]]
-    order = list(dict.fromkeys(order)) + [LEGACY]
+    order = list(dict.fromkeys(order)) + [TRIAL, LEGACY]
 
     table, daily_rows = [], []
     for strat in order:
@@ -515,7 +575,9 @@ def main(argv=None):
         if not syms:
             continue
         launch = _launch_of(strat)
-        start = launch or min(b.first for b in syms.values() if b.first)[:10]
+        first = min((b.first[:10] for b in syms.values() if b.first), default="")
+        last = max((b.last[:10] for b in syms.values() if b.last), default="")
+        start = launch or first
         closes = {s: daily_closes(s, start, headers) for s in syms} if strat != LEGACY else {}
         realized = sum(b.realized for b in syms.values())
         unreal, inv = 0.0, []
@@ -532,10 +594,7 @@ def main(argv=None):
                 inv.append(f"{b.qty:.4g} {s}" + (f" (incl. {b.carried_in} carried in)" if b.carried_in and not b.reconciled else ""))
         fills_n = sum(b.fills for b in syms.values())
         traded = sum(b.bought + b.sold for b in syms.values())
-        real_books = [b for b in syms.values() if b.first]
-        first = min(b.first for b in real_books)[:10]
-        last = max(b.last for b in real_books)[:10]
-        days = max(1, (dt.date.fromisoformat(today) - dt.date.fromisoformat(first)).days + 1)
+        days = max(1, (dt.date.fromisoformat(today) - dt.date.fromisoformat(first or today)).days + 1)
         total = realized + unreal
         mdd = 0.0
         if strat != LEGACY:
@@ -558,15 +617,18 @@ def main(argv=None):
         })
 
     # ── write files ──
+    fields = ["strategy", "first_fill", "last_fill", "days", "fills", "fills_per_day",
+              "traded_notional", "realized", "unrealized", "total", "fees", "max_dd",
+              "position_drift", "per_fill", "inventory", "status"]
     with open(LEDGER_CSV, "w", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=list(table[0].keys()))
+        w = csv.DictWriter(f, fieldnames=fields)
         w.writeheader(); w.writerows(table)
     with open(DAILY_CSV, "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=["date", "strategy", "realized", "unrealized", "total"])
         w.writeheader(); w.writerows(daily_rows)
     hist_new = not os.path.exists(HISTORY_CSV)
     with open(HISTORY_CSV, "a", newline="") as f:
-        cols = ["run_at"] + list(table[0].keys())
+        cols = ["run_at"] + fields
         w = csv.DictWriter(f, fieldnames=cols)
         if hist_new:
             w.writeheader()
@@ -584,25 +646,34 @@ def main(argv=None):
             print(f"[pnlLedger] chart failed: {getattr(e, 'stderr', e)}", file=sys.stderr)
 
     # ── discord text ──
-    live = [t for t in table if t["strategy"] != LEGACY]
+    live = [t for t in table if t["strategy"] not in (LEGACY, TRIAL)]
     legacy = next((t for t in table if t["strategy"] == LEGACY), None)
     tot_live = sum(t["total"] for t in live)
     lines = [f"**Strategy P&L ledger** - {now} ET  (paper, account-reconciled from Alpaca fills)",
              "```",
              f"{'strategy':<15}{'days':>5}{'fills':>7}{'realized':>10}{'fees':>7}{'unreal':>9}{'total':>9}{'maxDD':>9}{'$/fill':>8}  inventory",
              "-" * 100]
-    for t in live:
-        lines.append(f"{t['strategy']:<15}{t['days']:>5}{t['fills']:>7}{money(t['realized'],10)}"
+    def format_row(t):
+        return (f"{t['strategy']:<15}{t['days']:>5}{t['fills']:>7}{money(t['realized'],10)}"
                      f"{money(t['fees'],7)}{money(t['unrealized'])}{money(t['total'])}{money(t['max_dd'])}"
                      f"{t['per_fill']:>8.3f}  {t['inventory']}")
+    lines.extend(format_row(t) for t in live)
     lines.append("-" * 100)
     lines.append(f"{'LIVE TOTAL':<15}{'':>5}{sum(t['fills'] for t in live):>7}"
                  f"{money(sum(t['realized'] for t in live),10)}{money(sum(t['fees'] for t in live),7)}"
                  f"{money(sum(t['unrealized'] for t in live))}{money(tot_live)}")
+    for t in table:
+        if t["strategy"] == TRIAL:
+            lines.extend(["Paper experiment (excluded from live total):", format_row(t)])
     if legacy:
         lines.append(f"{'legacy/manual':<15}{legacy['days']:>5}{legacy['fills']:>7}{money(legacy['realized'],10)}"
                      f"{money(legacy['fees'],7)}{money(legacy['unrealized'])}{money(legacy['total'])}   pre-launch / non-strategy fills")
-    drifts = [t["position_drift"] for t in live if t["position_drift"]]
+    drifts = [t["position_drift"] for t in table if t["position_drift"]]
+    uncovered = uncovered_dropped_symbols(fills, positions, trial_start)
+    if trial_start is None:
+        lines.append("WARNING: SOXL trial marker missing or invalid; trial excluded, check coverage.")
+    if uncovered:
+        lines.append("WARNING: unaccounted dropped-symbol activity: " + ", ".join(uncovered))
     if drifts:
         lines.append("inventory reconciled to broker: " + " | ".join(drifts))
     lines.append(f"account equity {float(account['equity']):,.0f}  |  realized is net of fees (REG/TAF/CAT, crypto pair fees)  |  {n_new} new activities ingested")

@@ -6,7 +6,7 @@
 # Every on_message keyword trigger has become a @app_commands.command().
 # Where the original had a "thinking…" plain-text prefix, we now use
 # interaction.response.defer(thinking=True) so Discord shows the spinner.
-# Blocking subprocess/file-IO calls are run via asyncio.to_thread().
+# Child processes use CommandRunner, asyncio subprocesses, or worker threads.
 # All responses use interaction.followup.send() after a defer, or
 # interaction.response.send_message() for instant replies.
 #
@@ -69,11 +69,13 @@
 #   /duval  /westside
 
 import asyncio
+import logging
 import os
 import random
 import re
 import subprocess
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from datetime import datetime, timedelta
 import aiohttp
@@ -81,6 +83,7 @@ import discord
 from discord import app_commands
 import pandas as pd
 import spotifyAuth
+from command_runner import CommandRunner
 
 CURRENT_YEAR = datetime.now().year
 
@@ -329,6 +332,20 @@ def register_commands(tree: app_commands.CommandTree, guild: discord.Object,
     rp  = R_PATH
     pp  = PYTHON_PATH
     op  = OUTPUT_PATH
+    runner = CommandRunner(limit=2)
+
+    @asynccontextmanager
+    async def _chart_job(interaction, lock):
+        # Bound the entire request, including the queue and Discord upload.
+        try:
+            async with asyncio.timeout(300), lock:
+                yield
+        except TimeoutError:
+            await _send(interaction, "Chart request timed out. Please try again.", ephemeral=True)
+        except OSError:
+            logging.getLogger(__name__).exception("Chart request failed")
+            await _send(interaction, "Chart unavailable. Please try again later.", ephemeral=True)
+
     PYTHON = os.path.expanduser("~/discordBot/venv/bin/python3")
 
     # ── /standings ────────────────────────────────────────────────────────────
@@ -1873,161 +1890,77 @@ def register_commands(tree: app_commands.CommandTree, guild: discord.Object,
         else:
             await _send(interaction, "No NFL standings data available.")
 
+    # Each script writes a fixed PNG, which Discord reads during upload.
+    stats_locks = {pos: asyncio.Lock() for pos in ("WR", "TE", "RB", "QB")}
+
+    async def _position_stats(interaction, season, player, pos, description):
+        await _defer(interaction)
+        async with _chart_job(interaction, stats_locks[pos]):
+            script = f"nfl{pos.title()}Stats"
+            args = ["Rscript", os.path.join(rp, script + ".R")]
+            plr = player.strip() if player else ""
+            if season:
+                args.append(str(season))
+            elif plr:
+                # The R scripts require a season before the player argument.
+                latest = await runner.run([
+                    "Rscript", "-e",
+                    "suppressPackageStartupMessages({library(nflreadr)}); cat(get_latest_season())",
+                ], timeout=15)
+                args.append(latest.stdout.strip() or "2025")
+            if plr:
+                args.append(plr)
+            result = await runner.run(args, timeout=90)
+            out_png = os.path.join(op, "sports/nfl", script + ".png")
+            if result.returncode == 2:
+                err = next((line for line in result.stderr.splitlines() if "not found" in line.lower()),
+                           "Player not found.")
+                await _send(interaction, f"❌ {err}", ephemeral=True)
+                return
+            if result.returncode != 0 or not os.path.exists(out_png):
+                await _send(interaction, f"❌ {pos} stats failed", ephemeral=True)
+                return
+            await _send(interaction, description, file=discord.File(out_png))
+
     @nfl_group.command(name="wrstats", description="Advanced WR receiving stats - separation, YAC over expected (WR only)")
     @app_commands.describe(season="Season year (default: latest)", player="Optional: filter to a specific player")
     async def nfl_wrstats(interaction: discord.Interaction, season: int = None, player: str = None):
-        await _defer(interaction)
-        try:
-            yr = str(season) if season else ""
-            plr = player.strip() if player else ""
-            cmd_args = [os.path.join(rp, "nflWrStats.R")]
-            if yr:
-                cmd_args.append(yr)
-            if plr:
-                if not yr:
-                    # R script reads args positionally; must pass season before player
-                    import subprocess as _sp
-                    latest = _sp.run(["Rscript", "-e", "suppressPackageStartupMessages({library(nflreadr)}); cat(get_latest_season())"],
-                                     capture_output=True, text=True, timeout=15).stdout.strip()
-                    cmd_args.append(latest if latest else "2025")
-                cmd_args.append(plr)
-            result = await asyncio.to_thread(
-                lambda: __import__("subprocess").run(
-                    ["Rscript"] + cmd_args,
-                    capture_output=True, text=True, timeout=90
-                )
-            )
-            out_png = os.path.join(op, "sports/nfl/nflWrStats.png")
-            if result.returncode == 2:
-                err_line = next((l for l in result.stderr.splitlines() if "not found" in l.lower()), "Player not found.")
-                await _send(interaction, f"\u274c {err_line}", ephemeral=True); return
-            if result.returncode != 0 or not os.path.exists(out_png):
-                err = result.stderr[-400:] if result.stderr else "no output"
-                await _send(interaction, f"\u274c WR stats failed\n```{err}```", ephemeral=True); return
-            label = season or "latest"
-            subtitle = f" - {player}" if player else ""
-            await _send(interaction,
-                        f"**{label} NFL Advanced Receiving - WR{subtitle}**\nSeparation vs YAC Over Expected | bubble size = targets | color = Rec EPA | min 30 targets",
-                        file=discord.File(out_png))
-        except Exception as e:
-            await _send(interaction, f"\u274c error: {e}", ephemeral=True)
+        label = season or "latest"
+        subtitle = f" - {player}" if player else ""
+        await _position_stats(
+            interaction, season, player, "WR",
+            f"**{label} NFL Advanced Receiving - WR{subtitle}**\nSeparation vs YAC Over Expected | bubble size = targets | color = Rec EPA | min 30 targets",
+        )
 
     @nfl_group.command(name="testats", description="Advanced TE receiving stats - separation, YAC over expected (TE only)")
     @app_commands.describe(season="Season year (default: latest)", player="Optional: filter to a specific player")
     async def nfl_testats(interaction: discord.Interaction, season: int = None, player: str = None):
-        await _defer(interaction)
-        try:
-            yr = str(season) if season else ""
-            plr = player.strip() if player else ""
-            cmd_args = [os.path.join(rp, "nflTeStats.R")]
-            if yr:
-                cmd_args.append(yr)
-            if plr:
-                if not yr:
-                    # R script reads args positionally; must pass season before player
-                    import subprocess as _sp
-                    latest = _sp.run(["Rscript", "-e", "suppressPackageStartupMessages({library(nflreadr)}); cat(get_latest_season())"],
-                                     capture_output=True, text=True, timeout=15).stdout.strip()
-                    cmd_args.append(latest if latest else "2025")
-                cmd_args.append(plr)
-            result = await asyncio.to_thread(
-                lambda: __import__("subprocess").run(
-                    ["Rscript"] + cmd_args,
-                    capture_output=True, text=True, timeout=90
-                )
-            )
-            out_png = os.path.join(op, "sports/nfl/nflTeStats.png")
-            if result.returncode == 2:
-                err_line = next((l for l in result.stderr.splitlines() if "not found" in l.lower()), "Player not found.")
-                await _send(interaction, f"\u274c {err_line}", ephemeral=True); return
-            if result.returncode != 0 or not os.path.exists(out_png):
-                err = result.stderr[-400:] if result.stderr else "no output"
-                await _send(interaction, f"\u274c TE stats failed\n```{err}```", ephemeral=True); return
-            label = season or "latest"
-            subtitle = f" - {player}" if player else ""
-            await _send(interaction,
-                        f"**{label} NFL Advanced Receiving - TE{subtitle}**\nSeparation vs YAC Over Expected | bubble size = targets | color = Rec EPA | min 20 targets",
-                        file=discord.File(out_png))
-        except Exception as e:
-            await _send(interaction, f"\u274c error: {e}", ephemeral=True)
+        label = season or "latest"
+        subtitle = f" - {player}" if player else ""
+        await _position_stats(
+            interaction, season, player, "TE",
+            f"**{label} NFL Advanced Receiving - TE{subtitle}**\nSeparation vs YAC Over Expected | bubble size = targets | color = Rec EPA | min 20 targets",
+        )
 
     @nfl_group.command(name="rbstats", description="Advanced RB rushing stats - rush yards over expected, efficiency")
     @app_commands.describe(season="Season year (default: latest)", player="Optional: filter to a specific player")
     async def nfl_rbstats(interaction: discord.Interaction, season: int = None, player: str = None):
-        await _defer(interaction)
-        try:
-            yr = str(season) if season else ""
-            plr = player.strip() if player else ""
-            cmd_args = [os.path.join(rp, "nflRbStats.R")]
-            if yr:
-                cmd_args.append(yr)
-            if plr:
-                if not yr:
-                    # R script reads args positionally; must pass season before player
-                    import subprocess as _sp
-                    latest = _sp.run(["Rscript", "-e", "suppressPackageStartupMessages({library(nflreadr)}); cat(get_latest_season())"],
-                                     capture_output=True, text=True, timeout=15).stdout.strip()
-                    cmd_args.append(latest if latest else "2025")
-                cmd_args.append(plr)
-            result = await asyncio.to_thread(
-                lambda: __import__("subprocess").run(
-                    ["Rscript"] + cmd_args,
-                    capture_output=True, text=True, timeout=90
-                )
-            )
-            out_png = os.path.join(op, "sports/nfl/nflRbStats.png")
-            if result.returncode == 2:
-                err_line = next((l for l in result.stderr.splitlines() if "not found" in l.lower()), "Player not found.")
-                await _send(interaction, f"\u274c {err_line}", ephemeral=True); return
-            if result.returncode != 0 or not os.path.exists(out_png):
-                err = result.stderr[-400:] if result.stderr else "no output"
-                await _send(interaction, f"\u274c RB stats failed\n```{err}```", ephemeral=True); return
-            label = season or "latest"
-            subtitle = f" - {player}" if player else ""
-            await _send(interaction,
-                        f"**{label} NFL Advanced Rushing - RB{subtitle}**\nNGS Efficiency vs Rush Yards Over Expected per Carry | bubble = carries | min 50 att",
-                        file=discord.File(out_png))
-        except Exception as e:
-            await _send(interaction, f"\u274c error: {e}", ephemeral=True)
+        label = season or "latest"
+        subtitle = f" - {player}" if player else ""
+        await _position_stats(
+            interaction, season, player, "RB",
+            f"**{label} NFL Advanced Rushing - RB{subtitle}**\nNGS Efficiency vs Rush Yards Over Expected per Carry | bubble = carries | min 50 att",
+        )
 
     @nfl_group.command(name="qbstats", description="Advanced QB passing stats - CPOE, aggressiveness, EPA")
     @app_commands.describe(season="Season year (default: latest)", player="Optional: filter to a specific player")
     async def nfl_qbstats(interaction: discord.Interaction, season: int = None, player: str = None):
-        await _defer(interaction)
-        try:
-            yr = str(season) if season else ""
-            plr = player.strip() if player else ""
-            cmd_args = [os.path.join(rp, "nflQbStats.R")]
-            if yr:
-                cmd_args.append(yr)
-            if plr:
-                if not yr:
-                    # R script reads args positionally; must pass season before player
-                    import subprocess as _sp
-                    latest = _sp.run(["Rscript", "-e", "suppressPackageStartupMessages({library(nflreadr)}); cat(get_latest_season())"],
-                                     capture_output=True, text=True, timeout=15).stdout.strip()
-                    cmd_args.append(latest if latest else "2025")
-                cmd_args.append(plr)
-            result = await asyncio.to_thread(
-                lambda: __import__("subprocess").run(
-                    ["Rscript"] + cmd_args,
-                    capture_output=True, text=True, timeout=90
-                )
-            )
-            out_png = os.path.join(op, "sports/nfl/nflQbStats.png")
-            if result.returncode == 2:
-                err_line = next((l for l in result.stderr.splitlines() if "not found" in l.lower()), "Player not found.")
-                await _send(interaction, f"\u274c {err_line}", ephemeral=True); return
-            if result.returncode != 0 or not os.path.exists(out_png):
-                err = result.stderr[-400:] if result.stderr else "no output"
-                await _send(interaction, f"\u274c QB stats failed\n```{err}```", ephemeral=True); return
-            label = season or "latest"
-            subtitle = f" - {player}" if player else ""
-            await _send(interaction,
-                        f"**{label} NFL Advanced Passing - QB{subtitle}**\nAggressiveness % vs Completion % Above Expected | bubble = attempts | min 100 att",
-                        file=discord.File(out_png))
-        except Exception as e:
-            await _send(interaction, f"\u274c error: {e}", ephemeral=True)
+        label = season or "latest"
+        subtitle = f" - {player}" if player else ""
+        await _position_stats(
+            interaction, season, player, "QB",
+            f"**{label} NFL Advanced Passing - QB{subtitle}**\nAggressiveness % vs Completion % Above Expected | bubble = attempts | min 100 att",
+        )
 
     @nfl_group.command(name="olstats", description="Advanced OL blocking stats - pressure rate vs sack rate")
     @app_commands.describe(season="Season year (default: latest)",
@@ -3879,6 +3812,27 @@ def register_commands(tree: app_commands.CommandTree, guild: discord.Object,
     app_commands.Choice(name="Max",                          value="max"),
 ]
 
+    market_locks = {name: asyncio.Lock() for name in ("stock", "trade")}
+
+    async def _market_chart(interaction, ticker, tf, kind, caption):
+        await interaction.response.defer()
+        async with _chart_job(interaction, market_locks[kind]):
+            fetch = "fetchStockBars.py" if kind == "stock" else "marketTrades.py"
+            data = await runner.run([PYTHON, os.path.join(pp, fetch), ticker, tf], timeout=120)
+            if data.returncode:
+                await _send(interaction, f"Error fetching data for **${ticker}**.")
+                return
+            result = await runner.run(
+                ["Rscript", os.path.join(rp, kind + "Chart.R"), ticker, tf], timeout=90
+            )
+            output_path = os.path.join(op, "markets", kind + "chart.png")
+            if result.returncode:
+                await _send(interaction, f"Error generating chart for **${ticker}**.")
+            elif not os.path.exists(output_path):
+                await _send(interaction, "Chart file not found.")
+            else:
+                await _send(interaction, caption, file=discord.File(output_path))
+
     @markets_group.command(name="chart", description="return stock price chart")
     @app_commands.describe(ticker="ticker symbol (e.g. SPY, AAPL)", timeframe="time window to display (default: 6mo)")
     @app_commands.choices(timeframe=CHART_TIMEFRAME_CHOICES)
@@ -3890,39 +3844,7 @@ def register_commands(tree: app_commands.CommandTree, guild: discord.Object,
             return
 
         tf = timeframe.value if timeframe else "6mo"
-
-        await interaction.response.defer()
-
-        # Step 1: Fetch bar data from Alpaca
-        fetch_result = subprocess.run(
-            [PYTHON, os.path.join(pp, "fetchStockBars.py"), ticker, tf],
-            capture_output=True,
-            text=True
-        )
-        if fetch_result.returncode != 0:
-            await interaction.followup.send(f"Error fetching data for **${ticker}**.\n```{fetch_result.stderr[-1500:]}```")
-            print("FETCH ERROR:", fetch_result.stderr)
-            return
-
-        # Step 2: Generate chart
-        result = subprocess.run(
-            ["Rscript", os.path.join(rp, "stockChart.R"), ticker, tf],
-            capture_output=True,
-            text=True
-        )
-        if result.returncode != 0:
-            await interaction.followup.send(f"Error generating chart for **${ticker}**.")
-            print(result.stderr)
-            return
-
-        output_path = os.path.join(op, "markets/stockchart.png")
-        if os.path.exists(output_path):
-            await interaction.followup.send(
-                content=f"**${ticker}**",
-                file=discord.File(output_path)
-            )
-        else:
-            await interaction.followup.send("Chart file not found.")
+        await _market_chart(interaction, ticker, tf, "stock", f"**${ticker}**")
 
     TIMEFRAME_CHOICES = [
     app_commands.Choice(name="Recent - last hour of trading",         value="recent"),
@@ -3942,41 +3864,8 @@ def register_commands(tree: app_commands.CommandTree, guild: discord.Object,
             await interaction.response.send_message("Invalid ticker symbol.", ephemeral=True)
             return
 
-        await interaction.response.defer()
-
-        # Step 1: Pull trade data
-        pull_result = subprocess.run(
-            [PYTHON, os.path.join(pp, "marketTrades.py"), ticker, timeframe.value],
-            capture_output=True,
-            text=True
-        )
-
-        if pull_result.returncode != 0:
-            await interaction.followup.send(f"Error pulling trade data for **${ticker}**.\n```{pull_result.stderr[-1500:]}```")
-            print("PULL ERROR:", pull_result.stderr)
-            return
-
-        # Step 2: Generate chart
-        chart_result = subprocess.run(
-            ["Rscript", os.path.join(rp, "tradeChart.R"), ticker, timeframe.value],
-            capture_output=True,
-            text=True
-        )
-
-        if chart_result.returncode != 0:
-            await interaction.followup.send(f"Error generating chart for **${ticker}**.\n```{chart_result.stderr[-1500:]}```")
-            print("CHART ERROR:", chart_result.stderr)
-            return
-
-        output_path = os.path.join(op, "markets/tradechart.png")
-
-        if os.path.exists(output_path):
-            await interaction.followup.send(
-                content=f"**${ticker}** - {timeframe.name}",
-                file=discord.File(output_path)
-            )
-        else:
-            await interaction.followup.send("Chart file not found.")
+        await _market_chart(interaction, ticker, timeframe.value, "trade",
+                            f"**${ticker}** - {timeframe.name}")
 
     @markets_group.command(name="fear", description="CNN Fear & Greed Index")
     async def markets_fear(interaction: discord.Interaction):

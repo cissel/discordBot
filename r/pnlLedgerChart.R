@@ -14,7 +14,8 @@ d <- read_csv(file.path(base, "outputs/markets/pnl_ledger_daily.csv"),
 if (nrow(d) == 0) quit(status = 0)
 
 bg <- "#02233F"; txt <- "white"; grid <- "#274066"
-pal <- c("SPY autopilot" = "#2E7BE0", "Vol book (IC)" = "#E0392E")
+pal <- c("SPY autopilot" = "#2E7BE0", "Vol book (IC)" = "#E0392E",
+         "SOXL RL trial" = "#E0A02E")
 
 last <- d |> group_by(strategy) |> slice_max(date, n = 1, with_ties = FALSE) |>
   mutate(lab = sprintf("%s  %+.0f", strategy, total))
@@ -28,7 +29,7 @@ p <- ggplot(d, aes(date, total, colour = strategy)) +
   scale_colour_manual(values = pal, labels = setNames(last$lab, last$strategy), drop = TRUE) +
   scale_y_continuous(labels = label_dollar()) +
   scale_x_date(date_labels = "%b %d") +
-  labs(title = "Live strategy P&L (paper, mark-to-market)",
+  labs(title = "Paper strategy P&L (SOXL trial excluded from live total)",
        subtitle = sprintf("realized + unrealized, reconciled from Alpaca fills - through %s",
                           format(max(d$date), "%b %d, %Y")),
        x = NULL, y = NULL, colour = NULL,
